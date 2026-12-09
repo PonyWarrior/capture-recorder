@@ -39,7 +39,7 @@ const mod = (() => {
   for (const name of ['PathOfExileSteam.exe', 'PathOfExile.exe']) {
     try { return Process.getModuleByName(name); } catch (e) { }
   }
-  throw new Error('game module not found');
+  return Process.enumerateModules()[0];   // the main module, whatever the exe is called
 })();
 const LINK_TIME = mod.base.add(mod.base.add(0x3c).readU32() + 8).readU32();
 const text = (() => {
