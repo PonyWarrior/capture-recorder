@@ -1,0 +1,733 @@
+"""Self-checks for the capture recorder: record-all.js (needs node), run.py, scrub_capture.py, check_capture.py,
+capture_compare.py and capture_decode.py; no client or capture needed.
+
+
+    python tests/test_capture_tools.py
+"""
+import contextlib
+import copy
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import types
+import unittest
+import unittest.mock
+from pathlib import Path
+
+SCRIPTS = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(SCRIPTS), str(SCRIPTS / "frida")]
+import capture_compare as cc  # noqa: E402
+import capture_decode as cd  # noqa: E402
+import check_capture  # noqa: E402
+import scrub_capture  # noqa: E402
+
+
+def quiet(fn, *args):
+    with contextlib.redirect_stdout(io.StringIO()):
+        return fn(*args)
+
+
+def wstr_bytes(s):   # the client's compact wide string: ASCII as one byte, else 0x80 + UTF-16 unit or 0xC0 + 4 bytes
+    out = bytearray()
+    for ch in s:
+        c = ord(ch)
+        out += bytes([c]) if c < 0x80 else b"\x80" + c.to_bytes(2, "little") if c < 0x10000 else b"\xc0" + c.to_bytes(4, "little")
+    return bytes(out)
+
+
+def w(s):
+    return len(s).to_bytes(2, "big") + wstr_bytes(s)
+
+
+def write_jsonl(path, recs):
+    path.write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+
+
+def rec(seq, conn, d, b, framed="send", kept=False):
+    r = {"seq": seq, "t": seq, "conn": conn, "dir": d, "len": len(b), "hex": b.hex(), "framed": framed}
+    if kept:
+        r["kept"] = 2
+    return r
+
+
+class Compare(unittest.TestCase):
+    def test_trace_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = Path(d) / "gw.log"
+            log.write_text("x [packets] 1.2.3.4:5 <= 0x001b 3 B: 001B00\n"
+                           "x [packets] 1.2.3.4:5 => wire 2 B: 02B7\n"
+                           "x [packets] 1.2.3.4:5 => 0x0011 2 B: 0011\n", encoding="utf-8")
+            peers = cc.server_log(log)
+            self.assertEqual(peers["1.2.3.4:5"], {"C2S": [b"\x00\x1b\x00"], "wire": [b"\x02\xb7"], "S2C": [b"\x00\x11"]})
+            log.write_text("[packets] p <= 0x001b 3 B: 001B\n", encoding="utf-8")
+            with self.assertRaises(SystemExit):
+                cc.server_log(log)
+
+    def test_lists_and_streams(self):
+        a, b = [b"\x00\x01", b"\x00\x02"], [b"\x00\x01"]
+        self.assertEqual(quiet(cc.same_list, "x", a, a, "capture"), 0)
+        self.assertEqual(quiet(cc.same_list, "x", a, b, "capture"), 0)    # capture-only end tail
+        self.assertEqual(quiet(cc.same_list, "x", a, b, "server"), 1)     # tail on the wrong side
+        self.assertEqual(quiet(cc.same_list, "x", [b"\x00\x03"], b, "capture"), 1)
+        self.assertEqual(quiet(cc.same_stream, "x", [b"\x00", b"\x01\x02"], [b"\x00\x01", b"\x02"], "server"), 0)
+        self.assertEqual(quiet(cc.same_stream, "x", [b"\x00\x01"], [b"\x00\x01\x02"], "server"), 0)
+        self.assertEqual(quiet(cc.same_stream, "x", [b"\x00\x09\x02"], [b"\x00\x01\x02"], "server"), 1)
+
+    def test_capture_kinds(self):
+        recs = [{"conn": 1, "dir": "C2S", "len": 2, "hex": "0002", "framed": "flush"},
+                {"conn": 2, "dir": "C2S", "len": 2, "hex": "000f", "framed": "send"},
+                {"conn": 2, "dir": "S2C", "len": 2, "hex": "0011"},
+                {"conn": 3, "dir": "C2S", "len": 2, "hex": "000f", "framed": "flush"},   # a continuation, not a ticket
+                {"conn": 1, "dir": "C2S", "len": 9, "kept": 2, "hex": "0003", "framed": "flush"}]
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.jsonl"
+            p.write_text("\n".join(map(json.dumps, recs)) + "\n", encoding="utf-8")
+            conns = cc.capture(p)
+        self.assertEqual([c["kind"] for c in conns.values()], ["login", "instance", "?"])
+        self.assertEqual(conns[1]["redacted"], 1)
+
+
+class Decode(unittest.TestCase):
+    def test_names_from_src(self):
+        with tempfile.TemporaryDirectory() as d:
+            login = Path(d) / "Protocol" / "Login"
+            login.mkdir(parents=True)
+            (login / "Hello.cs").write_text("// class 0x99 in a comment\npublic sealed class Hello\n{\n    public const ushort Id = 0x0004;\n}\n", encoding="utf-8")
+            (Path(d) / "Game.cs").write_text("internal static class Ids\n{\n    const ushort ChatId = 0x0017, MoveId = 0x0011;\n    const ushort Other = 0x0001;\n}\n", encoding="utf-8")
+            names = cd.load_names(Path(d))
+        self.assertEqual(dict(names["login"]), {0x0004: ["Hello"]})
+        self.assertEqual(dict(names["instance"]), {0x0017: ["Ids.ChatId"], 0x0011: ["Ids.MoveId"]})
+        self.assertEqual(dict(cd.load_names(None)["instance"]), {})
+        self.assertEqual(cd.msg_id("0011ff"), 0x0011)
+
+
+class Scrub(unittest.TestCase):
+    def test_scrubber(self):   # layouts, encodings, same length, idempotence
+        W = lambda s: len(s).to_bytes(2, "big") + wstr_bytes(s)
+        rec = lambda seq, conn, d, b, framed="send": {"seq": seq, "t": 0, "conn": conn, "dir": d, "len": len(b), "hex": b.hex(),
+                                                      "framed": framed}
+        recs = [rec(0, 1, "C2S", b"\x00\x02", "flush"),
+                rec(1, 1, "S2C", b"\x00\x15\x01" + W("Hero_One") + W("Standard") + bytes(14) + b"\x00\x18\x00\x00"),
+                rec(2, 2, "C2S", b"\x00\x0f"),
+                rec(3, 2, "S2C", b"\x02\xcb" + bytes(5) + (8).to_bytes(4, "little") + "Hero_One".encode("utf-16-le") + b"\x01"),
+                rec(4, 2, "C2S", b"\x00\x15" + W("hello café") + b"\x00"),
+                rec(5, 2, "S2C", b"\x00\x17" + W("$Other_Guy") + W("wts") + W("TAG") + bytes(14)),
+                rec(6, 2, "S2C", b"\x00\xad" + W("Acct#1234") + W("") + b"\x05" + W("Hero_One") + b"\x5d"),
+                rec(7, 2, "S2C", b"\x00\xcf\x01" + W("Pal#0001") + W("Added as character Pal_C")),
+                rec(8, 2, "S2C", b"\x01\x50" + W("MyGuild") + bytes(12) + b"\x00\x01" + W("Acct#1234") + bytes(9)),
+                rec(9, 2, "C2S", b"\x02\xdd\x03GPU name\x00"),
+                rec(10, 2, "S2C", b"\x00\x99 Other_Guy Acct MyGuild" + "Pal".encode("utf-16-le") + b"a" * 40),
+                rec(11, 2, "C2S", b"\x00\x99" + W("Somebody") + b"\x00"),   # an unknown typed-text message
+                rec(12, 2, "S2C", b"\x00\x17" + b"\x00\x09ab")]            # a chat line that doesn't parse: zeroed
+        recs[0]["kept"] = recs[2]["kept"] = 2   # redacted openers, as recorded: they still set the connection kinds
+        recs.append(rec(13, 2, "C2S", b"\x00\x1b\x00\x03abc"))   # a tick whose counter reads as a text: kept
+        before = [bytes.fromhex(r["hex"]) for r in recs]
+        changed = scrub_capture.Scrubber().scrub_all(recs)
+        after = [bytes.fromhex(r["hex"]) for r in recs]
+        assert [len(a) for a in after] == [len(b) for b in before]
+        blob = b"".join(after)
+        for s in ("Hero_One", "Other_Guy", "Acct", "Pal", "MyGuild", "hello", "wts", "GPU", "Somebody", "TAG"):
+            for v in (s.encode(), s.encode("utf-16-le"), s.encode("utf-16-be"), wstr_bytes(s)):
+                assert v not in blob, (s, v)
+        assert b"Standard" in after[1] and after[1].endswith(b"\x00\x18\x00\x00")   # league and trailer kept
+        assert after[4] == b"\x00\x15\x00\x0a" + b"X" * 9 + b"\x80X\x00\x00"      # é: 0x80 + unit, still parses
+        assert after[12] == b"\x00\x17" + bytes(4) and recs[12]["scrubbed"] == [[2, 6]]
+        assert [r["seq"] for r in recs if "scrubbed" not in r] == [0, 2, 13]
+        assert changed["chat"] == 3 and changed["character list"] == 1 and changed["names"] >= 1, changed
+        again = scrub_capture.Scrubber().scrub_all(recs)   # idempotent: a scrubbed capture changes no more
+        assert not any(again.values()), again
+        assert [bytes.fromhex(r["hex"]) for r in recs] == after
+
+    def test_name_at_message_end(self):   # UTF-16BE or a cut-off UTF-16LE name as the last bytes: blanked, same length
+        s = scrub_capture.Scrubber()
+        s.learn("Abcde")
+        for b, want in ((b"\x00\x99\x01" + "Abcde".encode("utf-16-be"), b"\x00\x99\x01" + b"\x00X" * 5),
+                        (b"\x00\x99\x01" + "Abcde".encode("utf-16-le")[:-1], b"\x00\x99\x01" + (b"X\x00" * 5)[:-1])):
+            r = {"seq": 0, "t": 0, "conn": 1, "dir": "S2C", "len": len(b), "hex": b.hex(), "framed": "send"}
+            s.scrub(r)
+            out = bytes.fromhex(r["hex"])
+            assert len(out) == len(b), out
+            assert out == want, out
+
+    def test_check_capture(self):   # redaction and PII checks
+        def rec(seq, conn, d, hexs, framed="send", kept=False):
+            r = {"seq": seq, "t": seq, "conn": conn, "dir": d, "len": len(hexs) // 2, "hex": hexs, "framed": framed}
+            if kept:
+                r["kept"] = 2
+            return r
+        good = [rec(1, 1, "C2S", "0002", "flush", True), rec(2, 1, "S2C", "0004", kept=True), rec(3, 1, "S2C", "0014", kept=True),
+                rec(4, 2, "C2S", "000f", kept=True), rec(5, 2, "C2S", "000e", kept=True), rec(6, 2, "S2C", "1234aa"),
+                rec(7, 2, "C2S", "0100bb"), rec(8, 2, "S2C", "0027", kept=True), rec(9, 3, "C2S", "000f", kept=True)]
+        assert all(s == "OK" for s, _ in check_capture.check(good)), check_capture.check(good)
+        leak = good[:2] + [rec(3, 1, "S2C", "0014ff")] + good[3:]
+        assert any(s == "LEAK" and "0x0014" in t for s, t in check_capture.check(leak))
+        assert any(s == "WAIT" for s, _ in check_capture.check(good[:3]))
+        official = good[:2] + [rec(3, 1, "S2C", "0016ff")] + good[3:]   # the official client's ticket id
+        assert any(s == "LEAK" and "0x0016" in t for s, t in check_capture.check(official)), check_capture.check(official)
+        # identifiable info: a character list, a chat line typed and a known player, unscrubbed then scrubbed
+        def w(s):
+            return len(s).to_bytes(2, "big") + wstr_bytes(s)
+        chars = rec(10, 1, "S2C", (b"\x00\x15\x01" + w("Somechar") + w("Standard") + bytes(14) + b"\x00\x18\x00\x00").hex())
+        typed = rec(11, 3, "C2S", (b"\x00\x15" + w("hello there") + b"\x00").hex())
+        player = rec(12, 3, "S2C", (b"\x00\xad" + w("Someone#1234") + w("") + b"\x01").hex())
+        pi = good + [chars, typed, player]
+        res = check_capture.check(copy.deepcopy(pi))
+        for rule in ("character list", "chat", "known players"):
+            assert any(s == "LEAK" and f"({rule})" in t for s, t in res), (rule, res)
+        assert any(s == "LEAK" and t.startswith("chat:") for s, t in res), res
+        assert any(s == "LEAK" and t.startswith("character list:") for s, t in res), res
+        empty = rec(10, 1, "S2C", (b"\x00\x15\x00\x00\x18\x00\x00").hex())   # no characters: nothing to scrub
+        assert all(s == "OK" for s, _ in check_capture.check(good + [empty])), check_capture.check(good + [empty])
+        scrubbed = copy.deepcopy(pi)
+        scrub_capture.Scrubber().scrub_all(scrubbed)
+        assert all(s == "OK" for s, _ in check_capture.check(scrubbed)), check_capture.check(scrubbed)
+        assert any(s == "LEAK" and "x.timeline.txt" in t   # names are learned from records not scrubbed yet
+                   for s, t in check_capture.check(copy.deepcopy(pi), {"x.timeline.txt": "seq 10 somechar"})), "name in a text file"
+        loose = copy.deepcopy(pi)   # a learned name anywhere else, in any encoding
+        loose.append(rec(14, 3, "S2C", (b"\x00\x99\x00" + "Somechar".encode("utf-16-le")).hex()))
+        assert any(s == "LEAK" and "(names)" in t for s, t in check_capture.check(loose)), check_capture.check(loose)
+
+    def test_scrub_file(self):
+        recs = [{"seq": 0, "t": 0, "conn": 1, "dir": "C2S", "len": 2, "hex": "0002", "framed": "flush", "kept": 2},
+                {"seq": 1, "t": 0, "conn": 1, "dir": "S2C", "hex": (b"\x00\x15\x01" + w("Hero_One") + w("Standard")
+                                                                    + bytes(14) + b"\x00\x18\x00\x00").hex()}]
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.jsonl"
+            p.write_text("\n".join(map(json.dumps, recs)) + "\n", encoding="utf-8")
+            (Path(d) / "c.timeline.txt").write_text("seq 1 hero_one\n", encoding="utf-8")
+            s = scrub_capture.Scrubber()   # shared, as in run.py: the blanked records can't teach the name again
+            quiet(lambda: scrub_capture.scrub_files([p], s, texts=False))   # records only (run.py at a rotation)
+            self.assertNotIn("Hero_One".encode().hex(), p.read_text(encoding="utf-8"))
+            self.assertIn("hero_one", (Path(d) / "c.timeline.txt").read_text(encoding="utf-8"))
+            quiet(scrub_capture.scrub_file, p, s)
+            text = p.read_text(encoding="utf-8") + (Path(d) / "c.timeline.txt").read_text(encoding="utf-8")
+            self.assertNotIn("Hero_One".encode().hex(), text)
+            self.assertNotIn("hero_one", text.lower())
+            self.assertIn('"scrubbed"', text)
+
+    def test_text_and_records(self):
+        names = {"Hero_One", "abc", "Abcd"}
+        self.assertEqual(scrub_capture.scrub_text("seq 1 hero_one, xABCDy and abc.", names),
+                         "seq 1 XXXXXXXX, xXXXXy and XXX.")   # case-insensitive, inside longer runs, overlaps merged
+        self.assertEqual(scrub_capture.scrub_text("nothing here", names), "nothing here")
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "c.jsonl"
+            p.write_text('{"seq": 0}\n\n{"seq": 1}\n{"seq": 2, "he', encoding="utf-8")   # still being written
+            self.assertEqual([r["seq"] for r in scrub_capture.records(p)], [0, 1])
+            p.write_text('{"seq": 0}\n{"se\n{"seq": 2}\n', encoding="utf-8")   # broken mid-file: not silently skipped
+            with self.assertRaises(json.JSONDecodeError):
+                list(scrub_capture.records(p))
+
+
+class Parts(unittest.TestCase):
+    """run.py --rotate-file: one session in several part files (<base>.jsonl, <base>-part2.jsonl, ...)."""
+
+    def test_rotation_fake_stream(self):
+        sys.modules.setdefault("frida", types.ModuleType("frida"))   # run.py imports it; Records doesn't use it
+        import run
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "capture-x.jsonl"
+            records = run.Records(str(base), scrub_capture.Scrubber(), threading.Lock())
+            self.assertEqual(records.rotate(), {"rotated": None, "reason": "nothing recorded in this part yet"})
+
+            def batch(*recs):   # as record-all.js sends one: metadata in the payload, the bytes back to back in data
+                meta = [{k: v for k, v in r.items() if k != "hex"} for r in recs]
+                records.write({"type": "records", "records": meta},
+                              b"".join(bytes.fromhex(r["hex"])[:r.get("kept", r["len"])] for r in recs))
+
+            seq = iter(range(10 ** 6))
+            # part 1: login (its opener redacted, a raw S2C mentioning a name only learned in part 3), instance opens
+            batch(rec(next(seq), 1, "C2S", b"\x00\x02" + bytes(8), "flush", kept=True),
+                  rec(next(seq), 2, "C2S", b"\x00\x0f" + bytes(8), kept=True),
+                  rec(next(seq), 2, "S2C", b"\x00\x99" + "Late_Name".encode("utf-16-le")))
+            stop = threading.Event()
+
+            def stream():   # a fake message stream on another thread, as Frida's callbacks
+                while not stop.is_set():
+                    batch(*[rec(next(seq), 2, "S2C", b"\x01\x23\x45") for _ in range(5)])
+
+            t = threading.Thread(target=stream)
+            t.start()
+            r2 = records.rotate()
+            r3 = records.rotate()
+            stop.set()
+            t.join()
+            self.assertEqual((r2["rotated"], r2["records"], r2["finished"]), (2, "capture-x-part2.jsonl", "capture-x.jsonl"))
+            self.assertEqual((r3["rotated"], r3["records"]), (3, "capture-x-part3.jsonl"))
+            # part 3: a chat line from Late_Name: learned here, blanked in part 1 by the final pass
+            batch(rec(next(seq), 2, "S2C", b"\x00\x17" + w("Late_Name") + w("hi") + w("") + bytes(4)))
+            records.close()
+            parts = scrub_capture.session_parts(base)
+            self.assertEqual([p.name for p in parts], ["capture-x.jsonl", "capture-x-part2.jsonl", "capture-x-part3.jsonl"])
+            seqs = [[r["seq"] for r in scrub_capture.read(p)] for p in parts]
+            flat = [s for ss in seqs for s in ss]
+            self.assertEqual(flat, list(range(len(flat))))   # none lost, none twice, parts in order
+            self.assertEqual(len(flat), next(seq))
+            self.assertEqual(r2["count"], len(seqs[0]))
+            text = "".join(p.read_text(encoding="utf-8") for p in parts)
+            self.assertNotIn("Late_Name".encode("utf-16-le").hex(), text)
+            # an empty last part is removed at close
+            records = run.Records(str(Path(d) / "capture-y.jsonl"), None, threading.Lock())
+            batch(rec(0, 1, "S2C", b"\x00\x01"))
+            records.rotate()
+            records.close()
+            self.assertEqual([p.name for p in scrub_capture.session_parts(Path(d) / "capture-y.jsonl")], ["capture-y.jsonl"])
+
+    def test_scrub_and_check_across_parts(self):
+        p1 = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True),
+              rec(1, 1, "S2C", b"\x00\x04", kept=True),
+              rec(2, 1, "S2C", b"\x00\x16", kept=True),
+              rec(3, 2, "C2S", b"\x00\x0f", kept=True), rec(4, 2, "C2S", b"\x00\x0e", kept=True),
+              rec(5, 2, "S2C", b"\x00\x99" + "Hero_One".encode("utf-16-le")),
+              rec(6, 2, "C2S", b"\x01\x00\xbb")]
+        # part 2 starts mid-session: no login, and a character list on the login connection opened in part 1
+        p2 = [rec(7, 2, "S2C", b"\x12\x34\xaa"), rec(8, 2, "C2S", b"\x01\x00\xbb"),
+              rec(9, 1, "S2C", b"\x00\x15\x01" + w("Hero_One") + w("Standard") + bytes(14) + b"\x00\x18\x00\x00"),
+              rec(10, 2, "S2C", b"\x00\x27", kept=True), rec(11, 3, "C2S", b"\x00\x0f", kept=True)]
+        with tempfile.TemporaryDirectory() as d:
+            f1, f2 = Path(d) / "capture-z.jsonl", Path(d) / "capture-z-part2.jsonl"
+            write_jsonl(f1, p1)
+            write_jsonl(f2, p2)
+            # checker, before scrubbing: part 2 leaks the name (a LEAK in part 2 only), part 1 leaks it via part 2's name
+            ctx1, ctx2 = scrub_capture.read(f2), scrub_capture.read(f1)
+            res2 = check_capture.check(scrub_capture.read(f2), None, ctx2)
+            self.assertTrue(any(s == "LEAK" and "(character list)" in t for s, t in res2), res2)
+            res1 = check_capture.check(scrub_capture.read(f1), None, ctx1)
+            self.assertTrue(any(s == "LEAK" and "(names)" in t for s, t in res1), res1)
+            # by path: the other part is streamed as slim context, its names still count
+            run = subprocess.run([sys.executable, str(Path(check_capture.__file__)), str(f1)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertIn("(names)", run.stdout)
+            self.assertIn("(12 in the session)", run.stdout)
+            quiet(scrub_capture.scrub_file, f2)   # one part: the other part is read as context (kinds), not written
+            self.assertEqual(scrub_capture.read(f1), p1)
+            after2 = bytes.fromhex(scrub_capture.read(f2)[2]["hex"])
+            self.assertIn(b"Standard", after2)   # parsed as the login character list, not as a chat line
+            self.assertNotIn(b"Hero_One", after2)
+            write_jsonl(f2, p2)   # names are learned from unscrubbed records only (run.py keeps them in memory)
+            quiet(scrub_capture.scrub_files, [f1, f2])
+            self.assertNotIn("Hero_One".encode("utf-16-le").hex(), f1.read_text(encoding="utf-8"))
+            # checker on a part without the login: every check OK with the session as context
+            res2 = check_capture.check(scrub_capture.read(f2), None, scrub_capture.read(f1))
+            self.assertTrue(all(s == "OK" for s, _ in res2), res2)
+            self.assertIn(("OK", "5 messages recorded in this part (12 in the session)"), res2)
+            res1 = check_capture.check(scrub_capture.read(f1), None, scrub_capture.read(f2))
+            self.assertTrue(all(s == "OK" for s, _ in res1), res1)
+            # a ticket left unredacted on part 1's login connection, recorded in part 2: a LEAK in part 2 only
+            leak = scrub_capture.read(f2) + [rec(12, 1, "S2C", b"\x00\x16\xff")]
+            self.assertTrue(any(s == "LEAK" and "0x0016" in t
+                                for s, t in check_capture.check(leak, None, scrub_capture.read(f1))))
+            self.assertFalse(any(s == "LEAK" for s, _ in check_capture.check(scrub_capture.read(f1), None, leak)))
+            # by path (as the launcher calls it), the other parts of the session are found and used as context
+            run = subprocess.run([sys.executable, str(Path(check_capture.__file__)), str(f2)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("in the session", run.stdout)
+            # without the session, part 2 has no login: WAIT, never a false OK
+            alone = check_capture.check(scrub_capture.read(f2))
+            self.assertIn(("WAIT", "no login connection yet (log in)"), alone)
+
+
+class Samples(unittest.TestCase):
+    """run.py --samples K: per part, the first K records of each (connection kind, direction, id); openers always."""
+
+    def test_samples(self):
+        sys.modules.setdefault("frida", types.ModuleType("frida"))
+        import run
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "capture-s.jsonl"
+            records = run.Records(str(base), scrub_capture.Scrubber(), threading.Lock(), samples=2)
+
+            def batch(*recs):
+                meta = [{k: v for k, v in r.items() if k != "hex"} for r in recs]
+                records.write({"type": "records", "records": meta},
+                              b"".join(bytes.fromhex(r["hex"])[:r.get("kept", r["len"])] for r in recs))
+
+            seq = iter(range(1000))
+            batch(rec(next(seq), 1, "C2S", b"\x00\x02" + bytes(4), "flush", kept=True),   # login opener
+                  # the opener counts as one of its id's K: 1 more kept, 1 dropped
+                  *[rec(next(seq), 1, "C2S", b"\x00\x02" + bytes(4), "flush", kept=True) for _ in range(2)],
+                  *[rec(next(seq), 1, "S2C", b"\x00\x05\x01") for _ in range(4)],          # login 0x0005 x4
+                  rec(next(seq), 2, "C2S", b"\x00\x0f" + bytes(4), kept=True),            # instance opener
+                  *[rec(next(seq), 2, "S2C", b"\x00\x05\x02") for _ in range(3)],          # instance 0x0005: another kind
+                  *[rec(next(seq), 2, "C2S", b"\x01\x00\xbb") for _ in range(3)],
+                  # the name is scrubbed everywhere, here in a record the scrubber learned nothing from
+                  rec(next(seq), 2, "S2C", b"\x00\x99" + "Sample_Name".encode("utf-16-le")),
+                  # past K, a chat line is kept only if it taught the scrubber a name (so the files alone still
+                  # teach scrub_capture.py and check_capture.py every name): the third is kept, the fourth dropped
+                  *[rec(next(seq), 2, "S2C", b"\x00\x17" + w(n) + w("hi") + w("") + bytes(4))
+                    for n in ("Other_One", "Other_Two", "Sample_Name", "Other_One")])
+            r2 = records.rotate()
+            self.assertEqual(r2["count"], 2 + 2 + 1 + 2 + 2 + 1 + 3)
+            self.assertEqual(r2["dropped"], 1 + 2 + 1 + 1 + 1)
+            batch(*[rec(next(seq), 2, "S2C", b"\x00\x05\x02") for _ in range(3)],   # a new part: counts start again
+                  *[rec(next(seq), 2, "S2C", b"\x00\x27", kept=True) for _ in range(4)])   # zone changes: all kept
+            records.close()
+            p1, p2 = scrub_capture.session_parts(base)
+            ids = [(r["conn"], r["dir"], r["hex"][:4]) for r in scrub_capture.read(p1)]
+            self.assertEqual(ids.count((1, "S2C", "0005")), 2)
+            self.assertEqual(ids.count((2, "S2C", "0005")), 2)
+            self.assertIn((2, "C2S", "000f"), ids)
+            self.assertEqual(ids.count((1, "C2S", "0002")), 2)
+            self.assertEqual(ids.count((2, "S2C", "0017")), 3)
+            self.assertEqual(len(scrub_capture.read(p2)), 2 + 4)
+            self.assertNotIn("Sample_Name".encode("utf-16-le").hex(), p1.read_text(encoding="utf-8"))
+
+    def test_samples_needs_records(self):
+        run = subprocess.run([sys.executable, str(SCRIPTS / "frida/run.py"), "1", "x.js", "--samples", "3"],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("--samples needs --records", run.stderr)
+
+
+class FakeObs(threading.Thread):
+    """A tiny obs-websocket v5 server: upgrade, Hello (with a password challenge), Identify, a few requests."""
+
+    def __init__(self, password="pw", chapters=True, active=False):
+        super().__init__(daemon=True)
+        import socket
+        self.srv = socket.socket()
+        self.srv.bind(("127.0.0.1", 0))
+        self.srv.listen(8)
+        self.port = self.srv.getsockname()[1]
+        self.password, self.chapters, self.active = password, chapters, active
+        self.calls = []
+
+    def frame(self, conn, obj, op=1):
+        data = json.dumps(obj).encode() if op == 1 else obj
+        n = len(data)
+        conn.sendall(bytes([0x80 | op]) + (bytes([n]) if n < 126 else bytes([126]) + n.to_bytes(2, "big")) + data)
+
+    def read(self, conn):
+        def get(n):
+            out = b""
+            while len(out) < n:
+                got = conn.recv(n - len(out))
+                if not got:
+                    raise ConnectionError("client closed")
+                out += got
+            return out
+        b0, b1 = get(2)
+        n = b1 & 0x7F
+        n = int.from_bytes(get(2), "big") if n == 126 else int.from_bytes(get(8), "big") if n == 127 else n
+        assert b1 & 0x80, "client frames must be masked"
+        mask = get(4)
+        data = bytes(b ^ mask[i % 4] for i, b in enumerate(get(n)))
+        if b0 & 0x0F == 10:
+            self.pongs = getattr(self, "pongs", 0) + 1
+            return None
+        return json.loads(data)
+
+    def run(self):
+        import base64
+        import hashlib
+        while True:
+            try:
+                conn, _ = self.srv.accept()
+            except OSError:
+                return
+            with conn:
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    head += conn.recv(1024)
+                key = next(x.split(":", 1)[1].strip() for x in head.decode().split("\r\n") if x.lower().startswith("sec-websocket-key"))
+                acc = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+                conn.sendall(f"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                             f"Sec-WebSocket-Accept: {acc}\r\n\r\n".encode())
+                salt, challenge = "s4lt", "ch4llenge"
+                self.frame(conn, {"op": 0, "d": {"obsWebSocketVersion": "5.5.0", "rpcVersion": 1,
+                                                 "authentication": {"salt": salt, "challenge": challenge}}})
+                ident = self.read(conn)
+                secret = base64.b64encode(hashlib.sha256((self.password + salt).encode()).digest()).decode()
+                want = base64.b64encode(hashlib.sha256((secret + challenge).encode()).digest()).decode()
+                if ident["d"].get("authentication") != want:
+                    self.frame(conn, (4009).to_bytes(2, "big"), op=8)
+                    continue
+                self.frame(conn, {"op": 2, "d": {"negotiatedRpcVersion": 1}})
+                self.frame(conn, b"hi", op=9)   # a ping: the client must answer and go on
+                try:
+                    while True:
+                        req = self.read(conn)
+                        if req is None:   # the pong
+                            continue
+                        self.reply(conn, req["d"])
+                except (ConnectionError, OSError, ValueError, json.JSONDecodeError):
+                    pass
+
+    def reply(self, conn, d):
+        kind = d["requestType"]
+        self.calls.append(kind)
+        ok, data = True, {}
+        if kind == "GetRecordStatus" and self.active and getattr(self, "fail_status_after_start", False):
+            raise ConnectionError("dropped")   # the server goes away mid-command
+        if kind == "GetRecordStatus":
+            data = {"outputActive": self.active, "outputDuration": 1500 if self.active else 0,
+                    "outputTimecode": "00:00:01.500" if self.active else "00:00:00.000"}
+        elif kind == "StartRecord":
+            self.active = True
+        elif kind == "StopRecord":
+            self.active = False
+            data = {"outputPath": "C:\\Users\\someone\\Videos\\2026-12-09 15-00-00.mp4"}
+        elif kind == "CreateRecordChapter":
+            ok = self.chapters
+        self.frame(conn, {"op": 7, "d": {"requestType": kind, "requestId": d["requestId"], "responseData": data,
+                                         "requestStatus": {"result": ok, "code": 100 if ok else 702,
+                                                           "comment": None if ok else "not supported"}}})
+
+
+class Obs(unittest.TestCase):
+    """obs_sync.py against a fake obs-websocket server."""
+
+    def setUp(self):
+        import obs_sync
+        self.obs = obs_sync
+        self.env = unittest.mock.patch.dict(os.environ, {k: "" for k in
+                                                         ("OBS_WEBSOCKET_PASSWORD", "OBS_WEBSOCKET_PORT", "OBS_WEBSOCKET_HOST")})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def config(self, d, port, password="pw"):
+        cfg = Path(d) / "obs.json"
+        cfg.write_text(json.dumps({"port": port, "password": password}), encoding="utf-8")
+        return cfg
+
+    def test_start_marker_stop(self):
+        srv = FakeObs()
+        srv.start()
+        self.addCleanup(srv.srv.close)
+        with tempfile.TemporaryDirectory() as d:
+            base, cfg = str(Path(d) / "capture-o"), self.config(d, srv.port)
+            self.assertEqual(self.obs.run("start", base, config=cfg), ("OBS: recording started", 0))
+            text, code = self.obs.run("marker", base, "part 2", config=cfg)
+            self.assertEqual(code, 0)
+            self.assertIn("chapter 'part 2'", text)
+            srv.chapters = False   # older OBS or not Hybrid MP4: the time is logged instead
+            text, code = self.obs.run("marker", base, "part 3", config=cfg)
+            self.assertEqual(code, 0)
+            self.assertIn("logged; no chapter", text)
+            self.assertEqual(self.obs.run("stop", base, config=cfg)[1], 0)
+            lines = [json.loads(x) for x in Path(base + ".obs.txt").read_text(encoding="utf-8").splitlines()]
+            self.assertEqual([x["obs"] for x in lines], ["start", "marker", "marker", "stop"])
+            self.assertTrue(lines[0]["started"] and lines[0]["record_start"].endswith("Z"))
+            self.assertEqual([x.get("chapter") for x in lines[1:3]], [True, False])
+            self.assertEqual(lines[3]["file"], "2026-12-09 15-00-00.mp4")   # the name only, never the folder
+            self.assertNotIn("someone", Path(base + ".obs.txt").read_text(encoding="utf-8"))
+            self.assertIn("StopRecord", srv.calls)
+            self.assertTrue(getattr(srv, "pongs", 0))   # the server's ping was answered
+
+    def test_error_after_start_still_lets_stop_stop(self):
+        srv = FakeObs()
+        srv.fail_status_after_start = True   # GetRecordStatus breaks the connection once recording
+        srv.start()
+        self.addCleanup(srv.srv.close)
+        with tempfile.TemporaryDirectory() as d:
+            base, cfg = str(Path(d) / "capture-e"), self.config(d, srv.port)
+            text, code = self.obs.run("start", base, config=cfg)
+            self.assertEqual(code, 1, text)
+            self.assertIn("recording started, then", text)
+            line = json.loads(Path(base + ".obs.txt").read_text(encoding="utf-8"))
+            self.assertTrue(line["started"] and line["error"])
+            srv.fail_status_after_start = False
+            self.assertEqual(self.obs.run("stop", base, config=cfg), ("OBS: recording stopped (2026-12-09 15-00-00.mp4)", 0))
+            self.assertFalse(srv.active)
+
+    def test_already_recording_is_left_running(self):
+        srv = FakeObs(active=True)
+        srv.start()
+        self.addCleanup(srv.srv.close)
+        with tempfile.TemporaryDirectory() as d:
+            base, cfg = str(Path(d) / "capture-a"), self.config(d, srv.port)
+            text, code = self.obs.run("start", base, config=cfg)
+            self.assertEqual(code, 0)
+            self.assertIn("already recording", text)
+            self.assertEqual(self.obs.run("stop", base, config=cfg)[1], 0)
+            self.assertNotIn("StopRecord", srv.calls)
+            self.assertTrue(srv.active)
+
+    def test_no_obs_or_wrong_password(self):
+        srv = FakeObs()
+        srv.start()
+        self.addCleanup(srv.srv.close)
+        with tempfile.TemporaryDirectory() as d:
+            base = str(Path(d) / "capture-n")
+            text, code = self.obs.run("start", base, config=self.config(d, srv.port, "wrong"))
+            self.assertEqual(code, 4, text)   # OBS is there but set up wrong: shown in yellow, not grey
+            self.assertIn("password", text)
+            bad = Path(d) / "bad.json"
+            bad.write_text("{port: 4455", encoding="utf-8")
+            text, code = self.obs.run("start", base, config=bad)
+            self.assertEqual(code, 4, text)
+            self.assertIn("bad settings", text)
+            import socket
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            free = s.getsockname()[1]
+            s.close()
+            text, code = self.obs.run("start", base, config=self.config(d, free))
+            self.assertEqual(code, 3)
+            self.assertIn("not running", text)
+            self.assertFalse(Path(base + ".obs.txt").exists())   # nothing written without OBS
+            os.environ["OBS_WEBSOCKET_PASSWORD"] = "pw"   # the env var beats obs.json
+            os.environ["OBS_WEBSOCKET_PORT"] = str(srv.port)
+            self.assertEqual(self.obs.run("start", base, config=self.config(d, free, "wrong"))[1], 0)
+
+
+class Summary(unittest.TestCase):
+    """capture_summary.py: the session summary, and check_capture.py's check that it holds no personal data."""
+
+    def test_summary(self):
+        import capture_summary
+        try:
+            import pefile
+        except ImportError:
+            self.skipTest("pefile not installed")
+        exe = sys.executable   # a real PE file to read hook bytes from
+        pe = pefile.PE(exe, fast_load=True)
+        good_first = pe.get_data(0x1000, 16).hex(" ")
+        p1 = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 1, "S2C", b"\x00\x04", kept=True),
+              rec(2, 1, "S2C", b"\x00\x16", kept=True), rec(3, 2, "C2S", b"\x00\x0f", kept=True),
+              rec(4, 2, "C2S", b"\x00\x0e", kept=True), rec(5, 2, "S2C", b"\x12\x34\xaa"), rec(6, 2, "C2S", b"\x01\x00\xbb")]
+        p2 = [rec(7, 2, "S2C", b"\x12\x34\xaa"), rec(8, 2, "S2C", b"\x00\x27", kept=True), rec(9, 3, "C2S", b"\x00\x0f", kept=True)]
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(os.environ, {"USERNAME": "Tester_Q"}):
+            base = Path(d) / "capture-q"
+            write_jsonl(Path(f"{base}.jsonl"), p1)
+            write_jsonl(Path(f"{base}-part2.jsonl"), p2)
+            hooks = {"recv_commit": {"hook": "0x1000", "fields": {}, "first": good_first},
+                     "send_flush": {"hook": "0x1000", "fields": {}, "first": "00 " * 15 + "00"}}
+            log = [{"attached": 1, "time": "2026-12-09T10:00:00Z", "message": "listening"},
+                   {"type": "send", "payload": {"type": "recorder", "t0": "2026-12-09T09:59:59.000Z",
+                                                "build_link_time": "0x1", "module": "x.exe", "hooks": hooks}},
+                   {"type": "error", "description": "something"},
+                   {"rotated": 2, "records": "capture-q-part2.jsonl", "finished": "capture-q.jsonl", "count": 7},
+                   {"detached": 1, "time": "2026-12-09T10:05:00Z"}]
+            Path(f"{base}.log").write_text("".join(json.dumps(x) + "\n" for x in log), encoding="utf-8")
+            # with a BOM, as record.ps1's Add-Content -Encoding utf8 writes it (part 1's label was lost, 2026-12-09)
+            Path(f"{base}.parts.txt").write_text("part 1\tcapture-q.jsonl\tcard exchange\n"
+                                                 "part 2\tcapture-q-part2.jsonl\tmap 2\n", encoding="utf-8-sig")
+            Path(f"{base}.obs.txt").write_text(json.dumps({"obs": "start", "time": "2026-12-09T10:00:01.000Z"}) + "\n",
+                                               encoding="utf-8")
+            sm, text = capture_summary.write(Path(f"{base}.jsonl"), exe, 0)
+            self.assertEqual((sm["recorder"]["start"], sm["recorder"]["stop"], sm["recorder"]["errors"]),
+                             ("2026-12-09T10:00:00Z", "2026-12-09T10:05:00Z", 1))
+            self.assertEqual([p["messages"] for p in sm["parts"]], [7, 3])
+            self.assertEqual([p["label"] for p in sm["parts"]], ["card exchange", "map 2"])
+            self.assertIn("'card exchange'", text)
+            self.assertEqual(sm["parts"][0]["by_direction"], {"C2S": 4, "S2C": 3})
+            self.assertEqual(sm["parts"][1]["by_id"]["S2C"], {"instance 0x0027": 1, "instance 0x1234": 1})
+            self.assertEqual(sm["zone_changes"], [{"part": 2, "seq": 8, "t": 8, "time": "2026-12-09T09:59:59.008Z"}])
+            self.assertEqual((sm["hooks"]["recv_commit"]["same_as_file"], sm["hooks"]["send_flush"]["same_as_file"]),
+                             (True, False))
+            self.assertEqual(sm["client"]["size"], os.path.getsize(exe))
+            self.assertEqual(sm["obs"][0]["obs"], "start")
+            self.assertEqual(sm["scrub"], "ok")
+            self.assertEqual([p["check"] for p in sm["parts"]], ["OK", "OK"])   # session-wide checks: part 2's zone change counts
+            self.assertIn("DIFFERS from the exe", text)
+            # no personal data: the summary is clean for check_capture.py (it checks it with part 1)
+            home = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+            files = [Path(f"{base}.summary.json"), Path(f"{base}.session.txt")]
+            for f in files:
+                t = f.read_text(encoding="utf-8")
+                if exe.lower().startswith(home.lower()):
+                    self.assertIn("%USERPROFILE%", t)
+                self.assertNotIn(home.lower(), t.lower())
+                self.assertNotIn(home.replace("\\", "\\\\").lower(), t.lower())
+            res = check_capture.check_path(Path(f"{base}.jsonl"))
+            self.assertFalse([x for x in res if x[0] == "LEAK"], res)
+            # a user name or home folder in a summary file is a LEAK, and scrub_capture.py removes it
+            with open(files[1], "a", encoding="utf-8") as f:
+                f.write(f"by tester_q from D:\\Users\\tester_q\\Videos and {home}\\Videos\n")
+            res = check_capture.check_path(Path(f"{base}.jsonl"))
+            self.assertTrue(any(s == "LEAK" and "home folder or user name" in t for s, t in res), res)
+            quiet(scrub_capture.scrub_files, [Path(f"{base}.jsonl")])
+            # the user name in a path only: as a word it may be an ordinary one ("game", "admin")
+            self.assertIn("by tester_q from D:\\Users\\<user>\\Videos and %USERPROFILE%\\Videos",
+                          files[1].read_text(encoding="utf-8"))
+            res = check_capture.check_path(Path(f"{base}.jsonl"))
+            self.assertFalse([x for x in res if x[0] == "LEAK"], res)
+            # the summary is checked once written: had its own scrub missed something, the session says LEAK
+            real = capture_summary.summarize
+            with unittest.mock.patch.object(capture_summary.scrub_capture, "scrub_local", lambda t: t), \
+                    unittest.mock.patch.object(capture_summary, "summarize",
+                                               lambda *a: real(*a) | {"client": {"path": home + "\\x.exe"}}):
+                sm, text = capture_summary.write(Path(f"{base}.jsonl"), exe, 0)
+            self.assertEqual(sm["check"], "LEAK")
+            self.assertTrue(sm["summary_check"] and "LEAK" in text)
+            self.assertEqual(json.loads(files[0].read_text(encoding="utf-8"))["check"], "LEAK")
+
+
+class Scripts(unittest.TestCase):
+    def test_compile(self):
+        import py_compile
+        with tempfile.TemporaryDirectory() as d:
+            for f in ("frida/run.py", "capture_sigs.py", "scrub_capture.py", "check_capture.py", "obs_sync.py",
+                      "capture_summary.py"):
+                py_compile.compile(str(SCRIPTS / f), doraise=True, cfile=str(Path(d) / "x.pyc"))
+
+    def test_run_refuses_recorder_without_records(self):
+        run = subprocess.run([sys.executable, str(SCRIPTS / "frida/run.py"), "1", str(SCRIPTS / "frida/record-all.js")],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("needs --records", run.stderr)
+
+    def test_run_rotate_needs_records(self):
+        run = subprocess.run([sys.executable, str(SCRIPTS / "frida/run.py"), "1", "x.js", "--rotate-file", "r"],
+                             capture_output=True, text=True)
+        self.assertEqual(run.returncode, 2)
+        self.assertIn("--rotate-file needs --records", run.stderr)
+
+    def test_run_stop_file_while_waiting(self):   # stopped before the game started: exit 1, no records file left
+        with tempfile.TemporaryDirectory() as d:
+            stop, records = Path(d) / "s.stop", Path(d) / "c.jsonl"
+            stop.touch()
+            run = subprocess.run([sys.executable, str(SCRIPTS / "frida/run.py"), "no-such-process-x.exe", "--follow",
+                                  "--records", str(records), "--stop-file", str(stop), str(SCRIPTS / "frida/record-all.js")],
+                                 capture_output=True, text=True, timeout=60)
+            self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+            self.assertFalse(records.exists())
+
+
+class Target(unittest.TestCase):
+    """run.py's target as a full exe path: only a process started from that exe, not another copy of the game."""
+
+    def test_pick_pid_by_path(self):
+        sys.modules.setdefault("frida", types.ModuleType("frida"))
+        import run
+        with tempfile.TemporaryDirectory() as d:
+            mine, other = Path(d) / "a" / "Game.exe", Path(d) / "b" / "Game.exe"
+            procs = {11: other, 12: mine, 13: Path(d) / "c" / "Tool.exe"}
+
+            class Proc:
+                def __init__(self, pid):
+                    self.pid, self.name = pid, procs[pid].name
+                    self.parameters = {"path": str(procs[pid])}
+
+            class Device:
+                def enumerate_processes(self, pids=None, scope=None):
+                    return [Proc(p) for p in (pids if pids is not None else procs) if p in procs]
+
+            dev = Device()
+            self.assertEqual(run.pick_pid(dev, str(mine)), 12)
+            self.assertEqual(run.pick_pid(dev, str(other).upper()), 11)   # Windows paths: any case
+            self.assertEqual(run.pick_pid(dev, "Game.exe"), 11)            # a name: the first one, as before
+            self.assertEqual(run.pick_pid(dev, "13"), 13)
+            with self.assertRaises(SystemExit):
+                run.pick_pid(dev, str(Path(d) / "x" / "Game.exe"))
+            del procs[12]   # it exited between the listing and the path lookup
+            self.assertFalse(run.is_exe(dev, 12, str(mine)))
+
+
+class Recorder(unittest.TestCase):
+    def test_record_all_js(self):
+        # the only test of framing and redaction: fail, not skip, without node
+        self.assertIsNotNone(shutil.which("node"), "node not installed: record-all.js is not tested")
+        js = Path(__file__).resolve().parent / "test-record-all.js"
+        run = subprocess.run(["node", str(js)], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()
