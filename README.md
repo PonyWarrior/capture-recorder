@@ -100,7 +100,7 @@ client uses them:
 
 | connection, direction, id | what | blanked |
 |---|---|---|
-| login S→C 0x0015 | character list | names (leagues kept); names learned |
+| login S→C 0x0015 / 0x0017 | character list | names (leagues kept); names learned |
 | instance C→S 0x0015 | chat you type | text |
 | instance S→C 0x0017 | chat line | sender, text, guild tag; sender and tag learned |
 | instance S→C 0x00ad | friend/guild list entry | account, status, character; learned |
@@ -118,7 +118,7 @@ still change, a chat record without `scrubbed`, or a learned name in a text file
 **Limits — check before sharing:**
 - Names are learned only from the messages above. A name that arrives only elsewhere (party, trade or duel invites,
   whispers outside 0x0017, the party list: ids not identified) is blanked only if the same name was learned elsewhere.
-- Some official login messages are not identified (0x0041, 0x0047, 0x0011, 0x0015 blobs). A session or web token in one
+- Some official login messages are not identified (0x0041, 0x0047, 0x0011, 0x0015/0x0017 blobs). A session or web token in one
   of them would be recorded in full.
 - Names are learned from unscrubbed records only: if run.py is killed before its final pass, a name first learned late
   stays in earlier records, and the scripts can't re-learn it from already-scrubbed files.

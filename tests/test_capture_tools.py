@@ -192,6 +192,81 @@ class Scrub(unittest.TestCase):
         loose.append(rec(14, 3, "S2C", (b"\x00\x99\x00" + "Somechar".encode("utf-16-le")).hex()))
         assert any(s == "LEAK" and "(names)" in t for s, t in check_capture.check(loose)), check_capture.check(loose)
 
+    def test_login_char_list_0x0017(self):   # 3.30 login S2C 0x0017 character list (+2 from 3.29's 0x0015)
+        def mk(seq, conn, d, b, framed="send", kept=False):
+            r = {"seq": seq, "t": seq, "conn": conn, "dir": d, "len": len(b), "hex": b.hex(), "framed": framed}
+            if kept:
+                r["kept"] = 2
+            return r
+        base = [mk(1, 1, "C2S", b"\x00\x02", "flush", True), mk(2, 1, "S2C", b"\x00\x04", kept=True),
+                mk(3, 1, "S2C", b"\x00\x16", kept=True), mk(4, 2, "C2S", b"\x00\x0f", kept=True),
+                mk(5, 2, "C2S", b"\x00\x0e", kept=True), mk(6, 2, "S2C", b"\x12\x34\xaa"),
+                mk(7, 2, "C2S", b"\x01\x00\xbb"), mk(8, 2, "S2C", b"\x00\x27", kept=True),
+                mk(9, 3, "C2S", b"\x00\x0f", kept=True)]
+        payload = (b"\x00\x17\x02"
+                   + w("Alt_Char") + w("Standard") + bytes(14)
+                   + w("Main_Hero") + w("Solo Self-Found") + bytes(14)
+                   + b"\x01\x18\x00\x00")
+        chars17 = mk(10, 1, "S2C", payload)
+        mention = mk(11, 2, "S2C", b"\x00\x99" + "Alt_Char".encode("utf-16-le"))
+        # Unscrubbed 0x0017: both dry run and explicit character-list check flag LEAK, plus text leaks
+        res = check_capture.check(copy.deepcopy(base + [chars17]), {"x.timeline.txt": "alt_char"})
+        self.assertTrue(any(s == "LEAK" and "(character list)" in t for s, t in res), res)
+        self.assertTrue(any(s == "LEAK" and t.startswith("character list:") for s, t in res), res)
+        self.assertTrue(any(s == "LEAK" and "x.timeline.txt" in t for s, t in res), res)
+        # Partially scrubbed 0x0017 (played character already blanked from 0x02cb, alt still plain): LEAK until rescrubbed
+        partial = copy.deepcopy(chars17)
+        pbytes = bytearray(payload)
+        off = payload.index(b"Main_Hero")
+        pbytes[off:off + 9] = b"X" * 9
+        partial["hex"] = pbytes.hex()
+        partial["scrubbed"] = [[off, off + 9]]
+        res = check_capture.check(copy.deepcopy(base + [partial]))
+        self.assertTrue(any(s == "LEAK" and "(character list)" in t for s, t in res), res)
+        # Scrubbing blanks all entries, keeps leagues/trailer and length, learns names for other records, and is idempotent
+        recs = copy.deepcopy(base + [chars17, mention])
+        changed = scrub_capture.Scrubber().scrub_all(recs)
+        self.assertEqual(changed["character list"], 1)
+        self.assertEqual(changed["names"], 1)
+        after = bytes.fromhex(recs[-2]["hex"])
+        self.assertEqual(len(after), len(payload))
+        for nm in ("Alt_Char", "Main_Hero"):
+            self.assertNotIn(nm.encode(), after)
+            self.assertNotIn(nm.encode("utf-16-le"), bytes.fromhex(recs[-1]["hex"]))
+        self.assertIn(b"Standard", after)
+        self.assertIn(b"Solo Self-Found", after)
+        self.assertTrue(after.endswith(b"\x01\x18\x00\x00"))
+        self.assertTrue(all(s == "OK" for s, _ in check_capture.check(recs)), check_capture.check(recs))
+        again = scrub_capture.Scrubber().scrub_all(recs)
+        self.assertFalse(any(again.values()), again)
+        # Empty 0x0017 character list (7 bytes): OK and untouched
+        empty17 = mk(10, 1, "S2C", b"\x00\x17\x00\x00\x18\x00\x00")
+        self.assertTrue(all(s == "OK" for s, _ in check_capture.check(base + [empty17])))
+        # Malformed 0x0017 character list (>= 7 bytes): fail-closed (zeroed after id) and idempotent
+        bad17 = copy.deepcopy(base + [mk(10, 1, "S2C", b"\x00\x17\x01\x00\x09ab")])
+        scrub_capture.Scrubber().scrub_all(bad17)
+        self.assertEqual(bytes.fromhex(bad17[-1]["hex"]), b"\x00\x17" + bytes(5))
+        self.assertEqual(bad17[-1]["scrubbed"], [[2, 7]])
+        self.assertTrue(all(s == "OK" for s, _ in check_capture.check(bad17)))
+        # Short non-character-list login packets at the same ids stay untouched (3.29 0x0017 disconnect reason = 4B,
+        # 3.30 0x0015 create-character result = 5B) even when byte 2 is non-zero
+        short_msgs = [mk(10, 1, "S2C", b"\x00\x17\x01\x02"), mk(11, 1, "S2C", b"\x00\x15\x01\x02\x00")]
+        keep = copy.deepcopy(base + short_msgs)
+        self.assertFalse(any(scrub_capture.Scrubber().scrub_all(keep).values()))
+        self.assertEqual([r["hex"] for r in keep[-2:]], [r["hex"] for r in short_msgs])
+        self.assertTrue(all("scrubbed" not in r for r in keep[-2:]))
+        self.assertTrue(all(s == "OK" for s, _ in check_capture.check(keep)))
+        # Multi-part session via check_path: 0x0017 in part 2 teaches names to part 1 (slim context)
+        with tempfile.TemporaryDirectory() as d:
+            f1, f2 = Path(d) / "cap.jsonl", Path(d) / "cap-part2.jsonl"
+            write_jsonl(f1, base[:7] + [mention])
+            write_jsonl(f2, [chars17] + base[7:])
+            res1 = check_capture.check_path(f1)
+            self.assertTrue(any(s == "LEAK" and "(names)" in t for s, t in res1), res1)
+            quiet(scrub_capture.scrub_files, [f1, f2])
+            self.assertTrue(all(s == "OK" for s, _ in check_capture.check_path(f1)))
+            self.assertTrue(all(s == "OK" for s, _ in check_capture.check_path(f2)))
+
     def test_scrub_file(self):
         recs = [{"seq": 0, "t": 0, "conn": 1, "dir": "C2S", "len": 2, "hex": "0002", "framed": "flush", "kept": 2},
                 {"seq": 1, "t": 0, "conn": 1, "dir": "S2C", "hex": (b"\x00\x15\x01" + w("Hero_One") + w("Standard")
