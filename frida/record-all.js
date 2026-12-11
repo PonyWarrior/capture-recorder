@@ -35,12 +35,15 @@ const SIGS = {
 };
 /*END*/
 
-const mod = (() => {
-  for (const name of ['PathOfExileSteam.exe', 'PathOfExile.exe']) {
-    try { return Process.getModuleByName(name); } catch (e) { }
-  }
-  return Process.enumerateModules()[0];   // the main module, whatever the exe is called
-})();
+const mod = globalThis.protonRecorder
+  ? {name: globalThis.protonRecorder.name || 'PathOfExileSteam.exe',
+     base: ptr(globalThis.protonRecorder.base), size: globalThis.protonRecorder.size}
+  : (() => {
+      for (const name of ['PathOfExileSteam.exe', 'PathOfExile.exe']) {
+        try { return Process.getModuleByName(name); } catch (e) { }
+      }
+      return Process.enumerateModules()[0];   // the main module, whatever the exe is called
+    })();
 const LINK_TIME = mod.base.add(mod.base.add(0x3c).readU32() + 8).readU32();
 const text = (() => {
   const pe = mod.base.add(mod.base.add(0x3c).readU32()), n = pe.add(6).readU16();
@@ -76,7 +79,7 @@ const rva = p => '0x' + p.sub(mod.base).toString(16);
 
 // ---- the queue: records' metadata and their bytes, sent every FLUSH_MS or when large ----
 const FLUSH_MS = 200, FLUSH_BYTES = 1 << 20;
-let meta = [], chunks = [], queued = 0, seq = 0;
+let meta = [], chunks = [], queued = 0, seq = 0, stopping = false;
 const t0 = Date.now();
 // The first message of a connection: login handshake 0x0002, instance ticket 0x000f. Seen again on a known stream
 // object, the object was reused for a new socket, so it becomes a new connection.
@@ -131,7 +134,7 @@ function flush() {
   meta = []; chunks = []; queued = 0;
   send({type: 'records', records: m}, all.buffer);
 }
-setInterval(flush, FLUSH_MS);
+const flushTimer = setInterval(flush, FLUSH_MS);
 
 // ---- connections: one per stream object; a stream object reused for a new socket starts a new one ----
 const conns = new Map();
@@ -149,6 +152,7 @@ function conn(stream) {
 
 // ---- server 竊団lient: the message the pump just deserialised, straight from the decrypted receive ring ----
 Interceptor.attach(found.recv_commit.at.add(SIGS.recv_commit.hook), function () {
+  if (stopping) return;
   const s = this.context[SIGS.recv_commit.reg];
   const len = s.add(R.cursor).readU64().toNumber();
   if (len <= 0) return;
@@ -173,7 +177,9 @@ Interceptor.attach(found.recv_commit.at.add(SIGS.recv_commit.hook), function () 
 const inSend = new Set();   // thread ids inside send_locked
 Interceptor.attach(found.send_locked.at.add(SIGS.send_locked.hook), {
   onEnter(args) {
-    const s = args[0].add(L.stream).readPointer();
+    if (stopping) return;
+    // Under Proton/Wine, Gum's args[0] reads Linux SysV rdi instead of Win64 rcx.
+    const s = (globalThis.protonRecorder ? this.context.rcx : args[0]).add(L.stream).readPointer();
     this.tid = Process.getCurrentThreadId();
     inSend.add(this.tid);
     this.s = s;
@@ -181,7 +187,8 @@ Interceptor.attach(found.send_locked.at.add(SIGS.send_locked.hook), {
     if (s.add(L.uselock).readU8() === 0) markStart(s);   // unlocked path: nothing else writes concurrently
   },
   onLeave() {
-    inSend.delete(this.tid);
+    if (this.tid !== undefined) inSend.delete(this.tid);
+    if (stopping || !this.s) return;
     // The id each of its starts got, while still in the buffer: a start left by a socket torn down before its bytes
     // were flushed must not frame the next socket's first bytes as 'send' (a login opener would then not be seen).
     const c = conns.get(this.s.toString());
@@ -206,6 +213,7 @@ Interceptor.attach(found.send_locked.at.add(SIGS.send_locked.hook), {
   }
 });
 Interceptor.attach(found.send_locked.at.add(SIGS.send_locked.locked_hook), function () {
+  if (stopping) return;
   markStart(this.context[SIGS.send_locked.reg]);
 });
 function markStart(s) {
@@ -220,6 +228,7 @@ function markStart(s) {
   c.starts.push(p);
 }
 Interceptor.attach(found.send_flush.at.add(SIGS.send_flush.hook), function () {
+  if (stopping) return;
   const s = this.context[SIGS.send_flush.reg];
   const enc = s.add(F.enc).readU64().toNumber(), write = s.add(F.write).readU64().toNumber();
   if (write <= enc) return;
@@ -284,18 +293,34 @@ function concat(list) {
 
 send({type: 'recorder', t0: new Date(t0).toISOString(), build_link_time: '0x' + LINK_TIME.toString(16), module: mod.name,
       hooks: Object.fromEntries(Object.entries(found).map(([k, v]) => [k, {hook: rva(v.at.add(SIGS[k].hook)), fields: v.fields, first: v.first}]))});
-rpc.exports = {
-  finish() {
-    // C2S bytes held for a message still being written: record them as they are, so nothing is lost at detach
-    for (const c of conns.values()) {
-      if (!c.pending.length) continue;
-      const held = concat(c.pending).slice();
-      record('C2S', c.stream, held.buffer, {framed: sendStart(c, c.pendingAt, held) ? 'send' : 'flush', held: true});
-      c.pending = []; c.pendingAt = c.sent; c.starts = []; c.ids.clear();
-    }
-    flush();
-    return seq;
-  },
-  // Frida calls this at unload: records made between finish() and the detach go out too (if Frida still delivers them).
-  dispose() { flush(); },
-};
+function finish() {
+  // C2S bytes held for a message still being written: record them as they are, so nothing is lost at detach
+  for (const c of conns.values()) {
+    if (!c.pending.length) continue;
+    const held = concat(c.pending).slice();
+    record('C2S', c.stream, held.buffer, {framed: sendStart(c, c.pendingAt, held) ? 'send' : 'flush', held: true});
+    c.pending = []; c.pendingAt = c.sent; c.starts = []; c.ids.clear();
+  }
+  flush();
+  return seq;
+}
+if (typeof rpc !== 'undefined') {
+  rpc.exports = {
+    finish,
+    // Frida calls this at unload: records made between finish() and the detach go out too (if Frida still delivers them).
+    dispose() { flush(); },
+  };
+}
+if (globalThis.protonRecorder && typeof recv === 'function') {
+  (function waitFinish() {
+    recv(function (message) {
+      if (!message || message.type !== 'finish') { waitFinish(); return; }
+      if (!stopping) {
+        finish();
+        stopping = true;
+        if (typeof clearInterval === 'function') clearInterval(flushTimer);
+      }
+      send({type: 'finished', seq: seq});
+    });
+  })();
+}

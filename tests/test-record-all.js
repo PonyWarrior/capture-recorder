@@ -353,4 +353,97 @@ const B = s => Buffer.from(h(s), 'hex');
 globalThis.SAME_BAD = 8;
 assert.throws(() => load(false), /recv_commit: start offsets differ/);
 delete globalThis.SAME_BAD;
+
+// Proton/GumJS preload mode: module from globalThis.protonRecorder, Win64 rcx (not SysV args[0]), recv() finish
+// flushes and redacts held openers, clears the flush timer and stops further hooks.
+{
+  const MEM = new Uint8Array(0x80000), dv = new DataView(MEM.buffer);
+  class P {
+    constructor(a) { this.a = a; }
+    add(n) { return new P(this.a + Number(n)); }
+    sub(p) { return new P(this.a - p.a); }
+    toUInt32() { return this.a >>> 0; }
+    toString() { return '0x' + this.a.toString(16); }
+    readU8() { return MEM[this.a]; }
+    readU16() { return dv.getUint16(this.a, true); }
+    readU32() { return dv.getUint32(this.a, true); }
+    readU64() { const v = Number(dv.getBigUint64(this.a, true)); return {toNumber: () => v}; }
+    readPointer() { return new P(Number(dv.getBigUint64(this.a, true))); }
+    readByteArray(n) { return MEM.slice(this.a, this.a + n).buffer; }
+  }
+  const u32 = (a, v) => dv.setUint32(a, v, true), u64 = (a, v) => dv.setBigUint64(a, BigInt(v), true);
+  const hex = s => s.split(' ').map(t => t === '??' ? 0 : parseInt(t, 16));
+  u32(0x3c, 0x80); dv.setUint16(0x86, 1, true); dv.setUint16(0x94, 0, true); u32(0x88, 0x6b0cc6a3);
+  MEM.set([...Buffer.from('.text')], 0x98); u32(0x98 + 8, 0x1000); u32(0x98 + 12, 0x1000);
+  const FIELDS = {recv_commit: {cursor: 0x278, start: 0x268, end: 0x2a0, base: 0x298},
+                  send_flush: {enc: 0x260, write: 0x258, base: 0x280}, send_locked: {stream: 0xc288, uselock: 0x242}};
+  const at = {};
+  let o = 0x1100;
+  for (const [name, sig] of Object.entries(SIGS)) {
+    if (sig.prologue) { MEM.set(hex(sig.prologue[0]), o); o += -sig.hook; }
+    at[name] = o;
+    MEM.set(hex(sig.pattern), o);
+    for (const [f, off] of Object.entries(sig.fields)) u32(o + off, FIELDS[name][f]);
+    for (const [f, offs] of Object.entries(sig.same || {})) for (const off of offs) u32(o + off, FIELDS[name][f]);
+    o += sig.pattern.split(' ').length + 0x40;
+  }
+  const hooks = {}, sent = [];
+  let recvCb = null, cleared = false;
+  const ctx = {
+    protonRecorder: {base: '0x0', size: 0x80000, name: 'PathOfExileSteam.exe'},
+    ptr: s => new P(parseInt(s, 16)),
+    Process: {getCurrentThreadId: () => 1},
+    Memory: {
+      scanSync(base, size, pattern) {
+        const want = pattern.split(' ').map(t => t === '??' ? -1 : parseInt(t, 16)), hits = [];
+        for (let i = base.a; i + want.length <= base.a + size; i++) {
+          if (want.every((b, j) => b < 0 || MEM[i + j] === b)) hits.push({address: new P(i)});
+        }
+        return hits;
+      },
+    },
+    Interceptor: {attach(p, cb) { hooks[p.a] = cb; }},
+    send: (msg, data) => sent.push([msg, data]),
+    recv: cb => { recvCb = cb; },
+    setInterval: () => 42,
+    clearInterval: id => { if (id === 42) cleared = true; },
+  };
+  vm.runInNewContext(SRC, ctx);
+  const s = 0x10000, ring = s + 0x1000, sbuf = s + 0x2000, ic = s + 0x8000;
+  u64(s + 0x298, ring); u64(s + 0x2a0, ring + 64); u64(s + 0x280, sbuf); u64(ic + 0xc288, s);
+  const h = hooks[at.send_locked + SIGS.send_locked.hook];
+  const doSend = (parts) => {
+    const self = {context: {rcx: new P(ic)}};
+    MEM[s + 0x242] = 0;
+    // Pass bogus args[0] to confirm Win64 rcx is used under Proton instead of SysV rdi.
+    h.onEnter.call(self, [new P(0xdead)]);
+    parts.forEach((p, i) => {
+      if (i) { hooks[at.send_flush + SIGS.send_flush.hook].call({context: {rbx: new P(s)}}); u64(s + 0x258, 0); u64(s + 0x260, 0); }
+      const w = Number(dv.getBigUint64(s + 0x258, true));
+      MEM.set(p, sbuf + w); u64(s + 0x258, w + p.length);
+    });
+    h.onLeave.call(self);
+  };
+  doSend([B('000f 010203')]);
+  hooks[at.send_flush + SIGS.send_flush.hook].call({context: {rbx: new P(s)}}); u64(s + 0x258, 0); u64(s + 0x260, 0);
+  // Held 00 02 login opener at finish must be flushed, reopened as login and redacted (regression check).
+  doSend([B('0002 deadbeef'), B('cafe')]);
+  // Non-finish message must re-arm recv() without stopping.
+  recvCb({type: 'ping'});
+  assert.strictEqual(cleared, false);
+  recvCb({type: 'finish'});
+  assert.strictEqual(cleared, true);
+  // Hooks after finish must not emit any more records.
+  MEM.set(B('0005 99'), ring); u64(s + 0x268, 0); u64(s + 0x278, 3);
+  hooks[at.recv_commit + SIGS.recv_commit.hook].call({context: {rbx: new P(s)}});
+  const recs = [];
+  for (const [msg, data] of sent) {
+    if (msg.type !== 'records') continue;
+    let a = 0;
+    for (const r of msg.records) { const k = r.kept ?? r.len; recs.push({...r, hex: Buffer.from(data, a, k).toString('hex')}); a += k; }
+  }
+  assert.deepStrictEqual(recs.map(x => [x.conn, x.hex, x.kept, x.held]),
+    [[1, '000f', 2, undefined], [2, '0002', 2, true]]);
+  assert.ok(sent.some(([m]) => m.type === 'finished' && m.seq === 2));
+}
 console.log('record-all.js: ok');
