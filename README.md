@@ -26,6 +26,11 @@ This is not affiliated with or endorsed by Grinding Gear Games.
 - `pip install frida pefile` (the launcher offers to install them)
 - Optional: Node.js (one self-test runs the Frida script under node), OBS 28+ with its WebSocket server on (video sync)
 
+## Documentation
+
+The full guide is in [docs/](docs/README.md): install, recording, privacy and the checks, output files,
+troubleshooting, and [validating a new game version](docs/new-game-version.md).
+
 ## Quick start
 
 1. Close the game.
@@ -186,29 +191,15 @@ install it finds (Steam's `libraryfolders.vdf` and each library's `appmanifest_2
 `Grinding Gear Games\Path of Exile`). If it finds several and none is running, it asks you to pick one instead of
 guessing. Whatever was chosen, run.py checks the exe of the process it attaches to again, right before attaching.
 
-To verify a new build:
-1. `python client_version.py "<path>\PathOfExileSteam.exe"` prints the build's fields (and exits 1 while it is
-   newer than every listed build). `python capture_sigs.py` on the same exe must find each hook once (else see "A new client build" below).
-2. Add an entry to a local copy of `verified-versions.json` with those fields, `game_version` from the patch notes and
-   today's date in `verified`, so you can record a short **test session**: log in, open the character list, walk into
-   a town and an area, chat once, open the friends and guild panels. Don't share it.
-3. Run `scrub_capture.py` and `check_capture.py` on every part: everything OK, no LEAK. Then look for your account and
-   character names yourself in the records (as UTF-8, UTF-16LE and hex) and in the text files: none may be left. A
-   message id that moved (e.g. the character list going from 0x0015 to 0x0017) shows up here: fix the scrubber and
-   its tests first, then record a new test session.
-4. Fill in `redacted` and `scrubbed` with the ids the scrubber covers on that build, delete the test session and send
-   the entry with any fixes. An entry is only added after these steps.
+To verify a new build and send it as a pull request, follow
+[docs/new-game-version.md](docs/new-game-version.md): check the hooks, record a test session, check its scrubbing
+(no names left), write the entry. An entry is only added after these steps.
 
 ### A new client build
 
-Run `python capture_sigs.py <exe>` (the launcher does). If a signature matches 0 or 2+ times:
-1. Find the functions again in the new exe with a disassembler: the pump by its string "Unable to deserialise packet
-   with pid"; the flush by its `WSAEWOULDBLOCK` (0x2733) retry and the encrypt call through the stream's cipher
-   vtable; send_locked as the function every instance send calls (stream from the instance client, a lock flag set
-   to 1, the message's vtable+8 called under an SRW lock).
-2. Take the same instruction run as the old pattern, wildcard (`??`) struct offsets, displacements and relative
-   targets, keep opcodes and registers. Update `pattern`, `hook` and the `fields` byte offsets.
-3. `capture_sigs.py` again: one match each, plausible offsets.
+Run `python capture_sigs.py <exe>` (the launcher does). If a signature matches 0 or 2+ times, the Frida script's
+signatures need updating first: see
+[docs/new-game-version.md, "If the hooks don't fit"](docs/new-game-version.md#if-the-hooks-dont-fit).
 
 ## Video (OBS)
 
