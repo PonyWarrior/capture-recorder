@@ -1,7 +1,9 @@
 """Is a record-all.js capture complete and clean? (README.md; works while
 recording, and is what record.ps1 runs.)
 
-    python check_capture.py logs/capture-X.jsonl
+    python check_capture.py [--recording] logs/capture-X.jsonl
+
+--recording: the session is still recording, so its .markers.txt is left out (it is scrubbed and checked at the stop).
 
 Prints one line per check: OK, WAIT (not seen yet: play on), LEAK (recorded what a capture must not
 hold, a secret or identifiable information: delete the files, or run scrub_capture.py for the identifiable
@@ -202,7 +204,10 @@ def status(res):
 
 def main():
     args = sys.argv[1:]
-    res = check_path(next(a for a in args if a != "--recording"), recording="--recording" in args)
+    path = next((a for a in args if a != "--recording"), None)
+    if path is None:
+        sys.exit(__doc__)
+    res = check_path(path, recording="--recording" in args)
     for st, text in res:
         print(f"{st:4}  {text}")
     return status(res)

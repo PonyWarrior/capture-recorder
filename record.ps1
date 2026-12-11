@@ -302,7 +302,9 @@ $parts = @(1..$part | ForEach-Object { PartFile $_ } | Where-Object { Test-Path 
 if (-not $parts) {
     Say 'Nothing was recorded (the game was never started, or the recorder failed).' Yellow
     if (Test-Path "$p.markers.txt") {   # markers with no records to place them in, never scrubbed: removed
-        Remove-Item "$p.markers.txt" -ErrorAction SilentlyContinue; Say 'Its markers file was deleted.' Yellow
+        Remove-Item "$p.markers.txt" -ErrorAction SilentlyContinue
+        if (Test-Path "$p.markers.txt") { Say "Its markers file could not be deleted: $p.markers.txt (delete it yourself; its labels were not scrubbed)." Red }
+        else { Say 'Its markers file was deleted.' Yellow }
     }
     if (Test-Path "$p.err.txt") { Get-Content "$p.err.txt" | Select-Object -Last 10 | ForEach-Object { Say "  $_" Yellow } }
     Read-Host 'Press Enter to close this window' | Out-Null
