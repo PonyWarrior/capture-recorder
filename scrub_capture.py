@@ -387,7 +387,7 @@ def scrub_text(text, names):
     return "".join(pieces) + text[at:]
 
 
-def _marker_obj(line, first=False):
+def marker_obj(line, first=False):
     """The line as a dict if it has record.ps1's shape (keys marker/time/label once each, int or str values), else
     None: any other line (duplicate keys, nested values, other keys) is scrubbed and checked as raw text."""
     raw = line.lstrip("\ufeff") if first else line
@@ -407,10 +407,11 @@ def marker_text(text):
     """The user-supplied text of a .markers.txt file (labels, and any non-JSON lines), without the JSON keys or
     UTC timestamps so learned names like 'Mark' or 'Tim' don't match the structure itself."""
     out = []
-    for i, line in enumerate(text.splitlines()):
-        m = _marker_obj(line, first=i == 0)
+    for i, line in enumerate(text.split("\n")):   # not splitlines(): U+2028 in a label is no line end
+        m = marker_obj(line, first=i == 0)
         if m is None:
-            out.append(line)
+            if line.strip():
+                out.append(line)
             continue
         for k, v in m.items():
             if isinstance(v, str) and not (k == "time" and ISO_TIME.fullmatch(v)):
@@ -421,8 +422,8 @@ def marker_text(text):
 def scrub_markers(text, names):
     """Scrub learned names and local paths in .markers.txt values without corrupting JSON keys or timestamps."""
     out = []
-    for i, line in enumerate(text.splitlines(keepends=True)):
-        m = _marker_obj(line, first=i == 0)
+    for i, line in enumerate(re.findall(r"[^\n]*\n|[^\n]+$", text)):   # \n only, as marker_text
+        m = marker_obj(line, first=i == 0)
         if m is None:
             out.append(scrub_local(scrub_text(line, names)))
             continue
@@ -436,7 +437,7 @@ def scrub_markers(text, names):
         if changed:
             bom = "\ufeff" if i == 0 and line.startswith("\ufeff") else ""
             eol = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
-            out.append(bom + json.dumps(m, ensure_ascii=False) + eol)
+            out.append(bom + json.dumps(m) + eol)   # ASCII: a lone surrogate in a label stays an escape (UTF-8 can't write it)
         else:
             out.append(line)
     return "".join(out)

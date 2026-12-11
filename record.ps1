@@ -183,10 +183,18 @@ function Marker {
         }
         elseif ($k.Key -eq 'Enter') { if ($echo) { Write-Host '' }; break }
         elseif ($k.Key -eq 'Backspace') {
-            if ($typed) { $typed = $typed.Substring(0, $typed.Length - 1); if ($echo) { Write-Host -NoNewline "`b `b" } }
+            if ($typed) {   # an emoji is two UTF-16 units: erase both
+                $cut = if ($typed.Length -ge 2 -and [char]::IsLowSurrogate($typed[-1])) { 2 } else { 1 }
+                $typed = $typed.Substring(0, $typed.Length - $cut); if ($echo) { Write-Host -NoNewline "`b `b" }
+            }
         }
-        elseif (-not [char]::IsControl($k.KeyChar)) { $typed += $k.KeyChar; if ($echo) { Write-Host -NoNewline $k.KeyChar } }
+        elseif (-not [char]::IsControl($k.KeyChar) -and $typed.Length -lt 200) { $typed += $k.KeyChar; if ($echo) { Write-Host -NoNewline $k.KeyChar } }
     }
+    # keys still waiting after Enter (a pasted second line, typing on) are not commands: drop them, Ctrl+C still stops
+    $ignored = 0; $stop = $false
+    while ([Console]::KeyAvailable) { $k = [Console]::ReadKey($true); if (IsCtrlC $k) { $stop = $true } else { $ignored++ } }
+    if ($ignored) { Say "$ignored key(s) typed after Enter ignored." Yellow }
+    if ($stop) { Say "Marker $n saved; stopping." Green; return 'S' }
     $label = $typed.Trim()
     if ('S', 'N', 'C', 'M' -contains $label) { return $label.ToUpper() }
     $shown = ''
@@ -251,7 +259,7 @@ try {
             $key = "$($k.Key)"
             if ($key -eq 'M') {
                 if ($state -ne 'recording') { Say "Not recording$(if ($state -eq 'waiting') { ' yet: start the game first' } else { ': the game closed' })." Yellow }
-                else { do { $key = Marker } while ($key -eq 'M' -and (Poll) -eq 'recording') }   # an M label: the next marker
+                else { do { $key = Marker } while ($key -eq 'M' -and (Poll) -eq 'recording'); Poll | Out-Null }   # an M label: the next marker; the state again for an N label
                 if ($key -eq 'M') { Say 'Not recording: the game closed.' Yellow }
             }
             if ($key -eq 'S' -or $ctrlC) { $userStop = $true; break }

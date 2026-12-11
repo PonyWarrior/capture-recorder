@@ -50,12 +50,14 @@ def at(t0, ms):
     try:
         base = datetime.datetime.fromisoformat(t0.replace("Z", "+00:00"))
         return (base + datetime.timedelta(milliseconds=ms)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-    except (AttributeError, ValueError, OverflowError):   # OverflowError: a time near year 1 or 9999
+    except (AttributeError, TypeError, ValueError, OverflowError):   # a t that isn't a number; a time near year 1 or 9999
         return None
 
 
 def ms_since(t0, iso):
-    """ISO UTC time - t0 (ISO UTC) in ms, as the records' t; None if either is missing or has no UTC offset."""
+    """ISO UTC time - t0 (ISO UTC) in ms, as the records' t; None unless both are ISO UTC times ending in Z."""
+    if not all(isinstance(x, str) and scrub_capture.ISO_TIME.fullmatch(x) for x in (t0, iso)):
+        return None
     try:
         a, b = (datetime.datetime.fromisoformat(x.replace("Z", "+00:00")) for x in (t0, iso))
         return round((b - a).total_seconds() * 1000)
@@ -74,11 +76,17 @@ def area(b):
             "level": b[i] if i < len(b) else None}
 
 
+DAY_MS = 86_400_000
+MAX_VIDEO_MS = 2 * DAY_MS   # no OBS recording of one session is that long
+
+
 def video_time(obs, ms, t0):
     """h:mm:ss.mmm into the OBS video of the time t0 + ms, if OBS logged its record start."""
     start = next((o.get("record_start") for o in obs if o.get("obs") == "start" and o.get("record_start")), None)
     off = ms_since(start, at(t0, ms) or "") if start else None
-    if off is None or off < 0:
+    lead = ms_since(start, t0) if start else None
+    # OBS starts within seconds of the recorder; a start a day off or a video time past MAX_VIDEO_MS is a damaged line
+    if off is None or off < 0 or off > MAX_VIDEO_MS or lead is None or abs(lead) > DAY_MS:
         return None
     s = off / 1000
     return f"{int(s // 3600)}:{int(s % 3600 // 60):02d}:{s % 60:06.3f}"
@@ -87,18 +95,16 @@ def video_time(obs, ms, t0):
 def markers(base, t0):
     """record.ps1's M key: <base>.markers.txt, one JSON line each ({"marker": n, "time": ISO UTC, "label": ...}),
     written at the key press; a label typed after it comes as a later line {"marker": n, "label": ...} (no time).
+    Only lines in record.ps1's shape count (scrub_capture.marker_obj, as the scrub and the check read them).
     A number written twice with a time keeps its first line; a label line counts once its number has a time line."""
     out, by_n, labels = [], {}, {}
     try:
         text = Path(base + ".markers.txt").read_text(encoding="utf-8-sig", errors="replace")   # PowerShell 5 BOM
     except OSError:   # missing or unreadable (a folder, a lock): no markers, the summary goes on
         return out
-    for line in text.splitlines():
-        try:
-            m = json.loads(line)
-        except (ValueError, RecursionError):   # damaged line, a number too long for int(), nesting too deep
-            continue
-        if not isinstance(m, dict) or type(m.get("marker")) is not int or m["marker"] < 1:   # not bool, NaN, a list, 0
+    for line in text.split("\n"):   # not splitlines(): a label may hold U+2028 and other line breaks
+        m = scrub_capture.marker_obj(line)   # None: not JSON, or not record.ps1's shape (duplicate or other keys, ...)
+        if m is None or type(m["marker"]) is not int or m["marker"] < 1:   # not a str, 0
             continue
         label = m.get("label")
         label = label if isinstance(label, str) else ""   # record.ps1 writes strings: anything else is damage
@@ -149,16 +155,19 @@ def client(exe, hooks):
 
 def zone_index(visits, marks, obs, t0):
     """One entry per zone visit (instance connection with an S2C 0x001d), in time order, numbered from 1, with its
-    wall-clock and video times and the markers made in it."""
+    wall-clock and video times and the markers made in it. A marker is in the last zone that started at or before
+    it: one zone each, also when an old connection's late messages overlap the next zone, or during a loading."""
     out = sorted(visits, key=lambda v: v["t_start"])
-    timed = sorted((m["t"], i) for i, m in enumerate(marks) if m["t"] is not None)
-    mt = [t for t, _ in timed]
+    starts = [v["t_start"] for v in out]
     for n, v in enumerate(out, 1):
         v["zone"] = n
         v["time"] = at(t0, v["t_start"])
         v["video"] = video_time(obs, v["t_start"], t0)
-        v["markers"] = [marks[i]["marker"] for i in sorted(i for _, i in timed[bisect.bisect_left(mt, v["t_start"]):
-                                                                                 bisect.bisect_right(mt, v["t_end"])])]
+        v["markers"] = []
+    for m in marks:
+        k = bisect.bisect_right(starts, m["t"]) if m["t"] is not None else 0
+        if k:
+            out[k - 1]["markers"].append(m["marker"])
     for m in marks:
         m["video"] = video_time(obs, m["t"], t0) if m["t"] is not None else None
     return out

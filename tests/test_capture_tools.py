@@ -851,9 +851,7 @@ class Summary(unittest.TestCase):
             self.assertEqual([(x["conn"], x["area_hash"], x["first_seq"], x["last_seq"], x["messages"], x["video"])
                               for x in sm["zones"]], [(2, "0x88ce", 2, 3, 2, None), (2, "0x02e1", 5, 5, 1, None)])
             self.assertEqual([(m["marker"], m["label"], m["t"], m["seq"]) for m in sm["markers"]],
-                             [(1, "boss", 4, 4), (2, "", None, None), (5, "", None, None), (6, "", None, None),
-                              (7, "", None, None)])
-            self.assertEqual([m["time"] for m in sm["markers"]][2:], [None, None, None])
+                             [(1, "boss", 4, 4), (2, "", None, None)])   # 5-7: not record.ps1's shape
             self.assertEqual(sm["zones"][1]["markers"], [])   # marker 1 (t 4) is before zone 2 starts (t 5)
             json.loads(Path(f"{base}.summary.json").read_text(encoding="utf-8"),
                        parse_constant=lambda c: self.fail(f"{c} in summary.json"))
@@ -909,6 +907,40 @@ class Summary(unittest.TestCase):
             self.assertEqual((m[0]["marker"], m[0]["t"]), (1, 4)); self.assertNotIn("Tim", m[0]["label"])
             self.assertFalse(scrub_capture.text_hits(scrub_capture.marker_text(json.dumps({"marker": 1, "time": at(4)})),
                                                      names))
+        # the summary reads the same shape as the scrub: a duplicate key or an extra key is no marker;
+        # U+2028 in a label is no line end; a damaged t (a string) on an instance 0x0027 makes no crash
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "capture-s"
+            Path(f"{base}.markers.txt").write_text(
+                json.dumps({"marker": 1, "time": at(4), "label": "a\u2028b"}, ensure_ascii=False) + "\n"
+                + '{"marker": 4, "marker": 9, "time": "%s"}\n' % at(4)
+                + '{"marker": 3, "time": "%s", "label": "", "extra": {"a": 1}}\n' % at(4)
+                + json.dumps({"marker": 2, "time": at(5)}) + "\n", encoding="utf-8")
+            self.assertEqual([(m["marker"], m["label"]) for m in capture_summary.markers(str(base), at(0))],
+                             [(1, "a\u2028b"), (2, "")])
+            text = Path(f"{base}.markers.txt").read_text(encoding="utf-8")
+            self.assertEqual(scrub_capture.scrub_markers(text, {"Nobody"}), text)
+            write_jsonl(Path(f"{base}.jsonl"), [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 2, "C2S", b"\x00\x0f", kept=True),
+                                                dict(rec(2, 2, "S2C", b"\x00\x27"), t="5")])
+            self.assertEqual(capture_summary.write(Path(f"{base}.jsonl"))[0]["zone_changes"][0]["time"], None)
+            capture_summary.write(Path(f"{base}.jsonl"))
+        # overlapping zones (an old connection's late messages): a marker is in one zone, the later one
+        z = capture_summary.zone_index([{"t_start": 0, "t_end": 100}, {"t_start": 50, "t_end": 200}],
+                                       [{"marker": 1, "t": 60}, {"marker": 2, "t": -5}], [], at(0))
+        self.assertEqual([x["markers"] for x in z], [[], [1]])
+        # a far-off OBS start or a video time past two days: no video time
+        self.assertIsNone(capture_summary.video_time([{"obs": "start", "record_start": "0001-01-01T00:00:00Z"}], 0, at(0)))
+        self.assertIsNone(capture_summary.video_time([{"obs": "start", "record_start": at(0)}], 3 * 86_400_000, at(0)))
+        self.assertIsNone(capture_summary.ms_since("2026-01-01T00:00:00", "2026-01-01T00:00:01"))
+        self.assertIsNone(capture_summary.ms_since(at(0), "2026-12-09T10:00:00+05:00"))
+        # a lone surrogate in a label with a learned name: the rewritten line is ASCII and the file writable
+        with tempfile.TemporaryDirectory() as d:
+            mt = Path(d) / "capture-u.markers.txt"
+            mt.write_text('{"marker": 1, "time": "%s", "label": "\\ud800 Bobby"}\n' % at(4), encoding="utf-8")
+            new = scrub_capture.scrub_markers(mt.read_text(encoding="utf-8"), {"Bobby"})
+            mt.write_text(new, encoding="utf-8")
+            self.assertNotIn("Bobby", new); self.assertTrue(new.isascii())
+            self.assertFalse(scrub_capture.text_hits(scrub_capture.marker_text(new), {"Bobby"}))
         # lines not in record.ps1's shape are scrubbed and checked whole: a duplicate key, a nested value, a name as key
         for line in ('{"marker": 1, "label": "Alice", "label": "x"}', '{"marker": 1, "note": {"who": "Alice"}}',
                      '{"marker": 1, "Alice": ""}'):
