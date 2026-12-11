@@ -40,6 +40,8 @@ import urllib.request
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(ROOT))
+import client_version  # noqa: E402
+import consent  # noqa: E402
 import scrub_capture  # noqa: E402
 
 VERSION = "17.26.2"
@@ -56,6 +58,18 @@ FRAME = struct.Struct("<II")
 def now():
     """Wall-clock time, ISO UTC, matching frida/run.py's attach/detach log entries."""
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def gate(exe):
+    """Verify `exe` against verified-versions.json and return the capture header dict (home/user path scrubbed)."""
+    try:
+        return client_version.check(exe) | {"path": scrub_capture.scrub_local(os.path.realpath(exe))}
+    except ModuleNotFoundError as exc:
+        if exc.name == "pefile":
+            raise SystemExit("pefile is required to verify the client build: pip install pefile")
+        raise
+    except (client_version.NotVerified, OSError) as exc:
+        raise SystemExit(str(exc))
 
 
 def extract_devkit(data, tools_dir):
@@ -123,6 +137,14 @@ class Writer:
         self.lock = threading.Lock()
         self.count = 0
 
+    def begin(self, client):
+        """Write the {"client": ...} header line first in this capture, matching frida/run.py."""
+        with self.lock:
+            if self.file.closed:
+                return
+            self.file.write(json.dumps({"client": client}) + "\n")
+            self.file.flush()
+
     def log_event(self, event):
         with self.lock:
             if self.file.closed or not self.log_path:
@@ -179,10 +201,12 @@ def recv_exact(connection, size):
 
 
 class Receiver(threading.Thread):
-    def __init__(self, path, writer, redact=True):
+    def __init__(self, path, writer, redact=True, verify_client=None):
         super().__init__(daemon=True)
         self.path, self.writer = Path(path), writer
         self.redact = bool(redact)
+        self.verify_client = verify_client
+        self.client = None
         self.verified_redact = False
         self.stop = threading.Event()
         self.listening = threading.Event()
@@ -225,6 +249,12 @@ class Receiver(threading.Thread):
                 pid, uid, _ = struct.unpack("3i", creds)
                 if uid != os.getuid():
                     raise RuntimeError("capture stream belongs to another user")
+                if self.verify_client is not None:
+                    try:
+                        self.client = self.verify_client()
+                    except SystemExit as exc:
+                        raise RuntimeError(str(exc))
+                    self.writer.begin(self.client)
                 self.connection = connection
                 self.connected.set()
                 self.send_control({"type": "config", "redact": self.redact})
@@ -286,6 +316,12 @@ class Receiver(threading.Thread):
             if agent_redact is not self.redact:
                 raise RuntimeError(f"agent redaction mismatch (expected redact={self.redact}, "
                                    f"got {agent_redact!r}); aborting")
+            if self.client and self.client.get("link_time") and payload.get("build_link_time"):
+                want = client_version.link(self.client)
+                got = client_version.link({"link_time": payload.get("build_link_time")})
+                if want is not None and got != want:
+                    raise RuntimeError(f"live client link time {payload.get('build_link_time')} does not match "
+                                       f"verified exe {self.client.get('link_time')}; aborting")
             self.verified_redact = True
             hooks = payload.get("hooks") or {}
             print(f"[capture] agent ready: {payload.get('module')} link {payload.get('build_link_time')}, "
@@ -395,7 +431,7 @@ def launch_options(env, library):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--exe", help="PathOfExileSteam.exe (default: the Steam install)")
+    ap.add_argument("--exe", help="PathOfExileSteam.exe or its install folder (default: the Steam install)")
     ap.add_argument("--prefix", help="Proton prefix (default: Steam compatdata/238960/pfx)")
     ap.add_argument("--proton", help="Proton directory for umu-run (default: Proton - Experimental / GE-Proton)")
     ap.add_argument("--records", help="output .jsonl (default: logs/proton-<time>.jsonl; must not exist)")
@@ -406,9 +442,19 @@ def main():
     ap.add_argument("--no-check", action="store_true", help="skip check_capture.py at the end")
     args = ap.parse_args()
 
-    exe = Path(args.exe).expanduser().resolve() if args.exe else default_game()
+    # Ask/verify one-time risk consent before detecting, checking, building or touching any files.
+    consent.ensure()
+    if args.exe:
+        try:
+            exe = Path(client_version.game_exe(Path(args.exe).expanduser())).resolve()
+        except client_version.NoInstall as exc:
+            raise SystemExit(str(exc))
+    else:
+        exe = default_game()
     if not exe or not exe.is_file():
         raise SystemExit("PathOfExileSteam.exe was not found; pass --exe")
+    # Verify this build against verified-versions.json before downloading/compiling or starting anything.
+    gate(str(exe))
     prefix = Path(args.prefix).expanduser().resolve() if args.prefix else default_prefix()
     if not args.steam_options and (not prefix or not prefix.is_dir()):
         raise SystemExit("the Steam Proton prefix was not found; pass --prefix")
@@ -438,7 +484,7 @@ def main():
     if len(str(sock)) >= 100:
         writer.close()
         raise SystemExit("capture socket path is too long")
-    receiver = Receiver(sock, writer, redact=not args.no_redact)
+    receiver = Receiver(sock, writer, redact=not args.no_redact, verify_client=lambda: gate(str(exe)))
     receiver.start()
     receiver.listening.wait(5)
     if receiver.error:
@@ -505,12 +551,15 @@ def main():
             check_code = subprocess.run([sys.executable, str(ROOT / "check_capture.py"), str(records)]).returncode
             if check_code == 1:
                 print("[capture] WARNING: check_capture.py reported a LEAK — do not share this capture.", flush=True)
+            elif check_code == 3:
+                print("[capture] WARNING: check_capture.py reported UNVERIFIED — do not use or share this capture.",
+                      flush=True)
         print(f"[capture] {count} records in {records}" if count else "[capture] no records were written", flush=True)
         if game is not None and game.poll() is None:
             print("[capture] the game is still running; close it when you are done.", flush=True)
         if receiver.error:
             raise SystemExit(str(receiver.error))
-    return 1 if check_code == 1 else 0
+    return check_code if check_code in (1, 3) else 0
 
 
 if __name__ == "__main__":

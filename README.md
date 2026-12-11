@@ -25,7 +25,7 @@ This is not affiliated with or endorsed by Grinding Gear Games.
 - Windows (`Record capture.cmd`, `frida/run.py`) or Linux x86_64 with Proton (`./capture-poe-proton.sh`, see
   "Linux/Proton"), Python 3
 - Windows: `pip install frida pefile` (the launcher offers to install them)
-- Linux/Proton: `g++`, and `umu-run` (`umu-launcher`) or Steam launch options
+- Linux/Proton: `g++`, `pip install pefile`, and `umu-run` (`umu-launcher`) or Steam launch options
 - Optional: Node.js (one self-test runs the Frida script under node), OBS 28+ with its WebSocket server on (video sync)
 
 ## Quick start
@@ -219,8 +219,10 @@ into the Wine process (`LD_PRELOAD`) before Wine replaces its ELF image, then lo
 hooks and streams batches over a private Unix domain socket (`0o700` directory, `0o600` socket, `SO_PEERCRED` UID
 check).
 
-Requirements: Linux x86_64, Python 3, `g++`, and either `umu-run` (`umu-launcher`) or Steam launch options. The first
-run downloads the pinned Frida GumJS devkit (`17.26.2`, SHA-256 checked) into `linux/.tools/` and compiles
+Requirements: Linux x86_64, Python 3, `pefile` (`pip install pefile`, for build verification), `g++`, and either
+`umu-run` (`umu-launcher`) or Steam launch options. The first run asks the same one-time risk prompt (`consent.py`),
+checks the game exe against `verified-versions.json` (`client_version.py`, re-checked when the client connects),
+downloads the pinned Frida GumJS devkit (`17.26.2`, SHA-256 checked) into `linux/.tools/`, and compiles
 `linux/.build/proton-recorder.so` (both git-ignored).
 
 ```
@@ -234,8 +236,8 @@ Steam launch options). If `Proton - Experimental` is not found in your Steam lib
 `umu-run` download Proton (pass `--proton <path>` to pick a local Proton folder instead). When using `--steam-options`,
 clear Path of Exile's Steam Launch Options again once you are done recording so later launches do not keep preloading
 the library. Press **Ctrl-C** before closing the game to flush the final queue, detach the hooks, and leave the game
-running. Output is the same scrubbed JSONL format (plus sibling `.log`) as `frida/run.py`, followed by
-`check_capture.py`, and the same warning and scrubbing limits above apply.
+running. Output is the same scrubbed JSONL format (starting with the `{"client": ...}` header line, plus sibling `.log`) as
+`frida/run.py`, followed by `check_capture.py`, and the same warning and scrubbing limits above apply.
 
 ## Video (OBS)
 

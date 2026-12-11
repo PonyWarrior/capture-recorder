@@ -1197,15 +1197,17 @@ class Proton(unittest.TestCase):
     def test_writer_scrub_and_empty_cleanup(self):
         pc = self._mod()
         with tempfile.TemporaryDirectory() as d:
-            # empty capture removes its jsonl file on close
+            # empty capture (even with a client header) removes its jsonl file on close
             empty = Path(d) / "empty.jsonl"
             w0 = pc.Writer(empty, scrub_capture.Scrubber())
+            w0.begin(VERIFIED_CLIENT)
             self.assertEqual(w0.close(), 0)
             self.assertFalse(empty.exists())
 
-            # live + final scrub across records and sibling .log
+            # live + final scrub across header, records and sibling .log
             cap = Path(d) / "proton-1.jsonl"
             w1 = pc.Writer(cap, scrub_capture.Scrubber())
+            w1.begin(VERIFIED_CLIENT | {"path": "/games/HeroAlpha/PathOfExileSteam.exe"})
             w1.log_event({"attached": 1, "note": "HeroAlpha"})
             login_open = b"\x00\x02"
             char_list = (b"\x00\x17\x01" + w("HeroAlpha") + w("Standard") + bytes(14) + b"\x00\x18\x00\x00")
@@ -1218,9 +1220,40 @@ class Proton(unittest.TestCase):
             self.assertEqual(w1.close(), 3)
             # write after close is a safe no-op
             w1.write({"records": [{"seq": 3, "t": 4, "dir": "S2C", "conn": 1, "len": 2}]}, b"\x00\x05")
+            self.assertEqual(scrub_capture.header(cap)["game_version"], VERIFIED_CLIENT["game_version"])
+            self.assertNotIn("HeroAlpha", scrub_capture.header(cap)["path"])
             text = cap.read_text(encoding="utf-8")
             self.assertNotIn(b"HeroAlpha".hex(), text)
             self.assertNotIn("HeroAlpha", cap.with_suffix(".log").read_text(encoding="utf-8"))
+
+    def test_consent_and_version_gate(self):
+        pc = self._mod()
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "PathOfExileSteam.exe"
+            exe.write_bytes(b"MZ not really a game")
+            records = Path(d) / "out.jsonl"
+            # Non-interactive unaccepted consent refuses before touching anything.
+            env_no_consent = os.environ | {"LOCALAPPDATA": str(Path(d) / "empty-appdata")}
+            r1 = subprocess.run([sys.executable, str(SCRIPTS / "linux/proton_capture.py"), "--exe", str(exe),
+                                 "--records", str(records), "--steam-options"],
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env_no_consent, timeout=30)
+            self.assertNotEqual(r1.returncode, 0)
+            self.assertIn("has not been accepted yet", r1.stderr)
+            self.assertFalse(records.exists())
+            # With consent accepted, an unverified exe is refused before building or writing records.
+            r2 = subprocess.run([sys.executable, str(SCRIPTS / "linux/proton_capture.py"), "--exe", str(exe),
+                                 "--records", str(records), "--steam-options"],
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertIn("update the recorder or verify this version", r2.stderr.lower())
+            self.assertFalse(records.exists())
+            # gate() accepts a verified build and returns scrubbed path.
+            old = {k: v for k, v in VERIFIED_CLIENT.items() if k != "game_version"} | {"sha256": "cd" * 32,
+                                                                                        "link_time": "0x6af26d5e"}
+            with unittest.mock.patch.object(client_version, "identify", lambda p: dict(old)):
+                hdr = pc.gate(str(exe))
+            self.assertEqual(hdr["not_newer_than"], "3.30.0e")
+            self.assertEqual(hdr["path"], scrub_capture.scrub_local(os.path.realpath(exe)))
 
     def test_steam_discovery_and_launch_options(self):
         pc = self._mod()
@@ -1283,7 +1316,7 @@ class Proton(unittest.TestCase):
             sock_path = Path(d) / "cap.sock"
             cap = Path(d) / "proton-test.jsonl"
             writer = pc.Writer(cap, scrub_capture.Scrubber())
-            rec1 = pc.Receiver(sock_path, writer)
+            rec1 = pc.Receiver(sock_path, writer, verify_client=lambda: dict(VERIFIED_CLIENT))
             rec1.start()
             self.assertTrue(rec1.listening.wait(3))
             self.assertIsNone(rec1.error)
@@ -1330,6 +1363,7 @@ class Proton(unittest.TestCase):
             cli.close()
             self.assertTrue(rec1.finished.is_set())
             self.assertEqual(writer.close(), 1)
+            self.assertEqual(scrub_capture.header(cap), VERIFIED_CLIENT)
             log_lines = [json.loads(x) for x in cap.with_suffix(".log").read_text(encoding="utf-8").splitlines()]
             self.assertTrue(any("attached" in x for x in log_lines))
             self.assertTrue(any(x.get("payload", {}).get("type") == "recorder" for x in log_lines))
@@ -1338,7 +1372,7 @@ class Proton(unittest.TestCase):
             # Mismatched agent redaction must abort before writing any records.
             cap_bad = Path(d) / "proton-bad.jsonl"
             w_bad = pc.Writer(cap_bad, scrub_capture.Scrubber())
-            rec_bad = pc.Receiver(sock_path, w_bad, redact=True)
+            rec_bad = pc.Receiver(sock_path, w_bad, redact=True, verify_client=lambda: dict(VERIFIED_CLIENT))
             rec_bad.start()
             self.assertTrue(rec_bad.listening.wait(3))
             cli2 = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
@@ -1352,6 +1386,25 @@ class Proton(unittest.TestCase):
             self.assertIn("redaction mismatch", str(rec_bad.error))
             self.assertEqual(w_bad.close(), 0)
             self.assertFalse(cap_bad.exists())
+
+            # Mismatched live build_link_time vs verified exe must also abort before writing any records.
+            cap_lt = Path(d) / "proton-bad-lt.jsonl"
+            w_lt = pc.Writer(cap_lt, scrub_capture.Scrubber())
+            rec_lt = pc.Receiver(sock_path, w_lt, redact=True, verify_client=lambda: dict(VERIFIED_CLIENT))
+            rec_lt.start()
+            self.assertTrue(rec_lt.listening.wait(3))
+            cli3 = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
+            cli3.connect(str(sock_path))
+            self.assertEqual(read_control(cli3), {"type": "config", "redact": True})
+            body3 = json.dumps({"type": "send", "payload": {
+                "type": "recorder", "redact": True, "build_link_time": "0x6c000000", "hooks": {}}}).encode()
+            cli3.sendall(struct.pack("<II", len(body3), 0) + body3)
+            self.assertTrue(rec_lt.closed.wait(3))
+            cli3.close()
+            self.assertIsNotNone(rec_lt.error)
+            self.assertIn("does not match verified exe", str(rec_lt.error))
+            self.assertEqual(w_lt.close(), 0)
+            self.assertFalse(cap_lt.exists())
 
 
 class Recorder(unittest.TestCase):
