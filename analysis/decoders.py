@@ -34,12 +34,25 @@ def oid(b):
     return struct.unpack_from('>I', b, 2)[0]
 
 
+def wstr(b, i):
+    """Compact wide string at b[i] (u16 BE code-point count: ASCII 1B, 0x80 + UTF-16LE u16, 0xC0 + u32 LE) -> (str, next)."""
+    n = struct.unpack_from('>H', b, i)[0]; p = i + 2; out = []
+    for _ in range(n):
+        if p >= len(b): raise ValueError("compact wide string truncated")
+        c = b[p]
+        w = 1 if c < 0x80 else 3 if c == 0x80 else 5 if c == 0xc0 else 0
+        if not w or p + w > len(b): raise ValueError("invalid compact wide string")
+        out.append(chr(c) if w == 1 else chr(int.from_bytes(b[p + 1:p + w], 'little') & 0x10ffff))
+        p += w
+    return ''.join(out), p
+
+
 def area_info(b):
     """S2C 0x001d: the zone's area. level 0 = the area's own level (towns, hideouts): use WorldAreas.AreaLevel."""
     i = 2
     inst, area = struct.unpack_from('>IH', b, i); i += 6
-    n = struct.unpack_from('>H', b, i)[0]; i += 2
-    league = b[i:i + n].decode('utf-8', 'replace'); i += n
+    league, i = wstr(b, i)
+    if i + 12 > len(b): raise ValueError("0x001d too short")
     seed = b[i:i + 8].hex(); i += 8
     f0, f1, f2 = b[i:i + 3]; i += 3
     level = b[i]; i += 3
@@ -83,6 +96,7 @@ def death_by(b):
 
 def object_update(b):
     """S2C 0x02c2 object state change; kind 0x7000 (bytes 70 00) is a death."""
+    if len(b) < 8: raise ValueError("0x02c2 too short")
     kind = b[6:8]
     return {"id": oid(b), "kind": kind.hex(), "death": kind == b'\x70\x00'}
 
@@ -114,6 +128,7 @@ def rotation(b):
 
 def _item(b, o):
     ln = struct.unpack_from('>H', b, o)[0]
+    if ln < 6 or o + 2 + ln > len(b): raise ValueError("item blob truncated")
     return {"hash": struct.unpack_from('>I', b, o + 2)[0], "flags": struct.unpack_from('<H', b, o + 6)[0], "len": ln}, o + 2 + ln
 
 
@@ -121,7 +136,9 @@ def inventory_delta(b):
     """S2C 0x00c5: removed item ids ("all" = cleared) and added items with cell x, y."""
     man = b[2]; inv, rev, nr = struct.unpack_from('>III', b, 3); o = 15
     if nr == 0xffffffff: rem = "all"
-    else: rem = list(struct.unpack_from(f'>{nr}I', b, o)); o += 4 * nr
+    else:
+        if o + 4 * nr > len(b): raise ValueError("0x00c5 removed list truncated")
+        rem = list(struct.unpack_from(f'>{nr}I', b, o)); o += 4 * nr
     na = struct.unpack_from('>I', b, o)[0]; o += 4; add = []
     for _ in range(na):
         iid = struct.unpack_from('>I', b, o)[0]; x, y = b[o + 4], b[o + 5]
@@ -144,8 +161,10 @@ def stash_tabs(b):
     kind, u29, cnt = b[2], b[3], struct.unpack_from('>H', b, 4)[0]; p = 6; tabs = []
     for i in range(cnt):
         inv, col = struct.unpack_from('>II', b, p); p += 8
-        ln = struct.unpack_from('>H', b, p)[0]; name = b[p + 2:p + 2 + ln].decode('utf-8', 'replace'); p += 2 + ln
-        ln = struct.unpack_from('>H', b, p)[0]; sid = b[p + 2:p + 2 + ln].decode('utf-8', 'replace'); p += 2 + ln
+        name, p = wstr(b, p)
+        ln = struct.unpack_from('>H', b, p)[0]
+        if p + 2 + ln > len(b): raise ValueError("0x013e tab id truncated")
+        sid = b[p + 2:p + 2 + ln].decode('utf-8', 'replace'); p += 2 + ln
         pos, fl, ld, par = struct.unpack_from('>HBBH', b, p); p += 6
         t = {"index": i, "inventory": inv, "colour_id": col, "name": name, "id": sid, "pos": pos, "flags": fl, "ld": ld,
              "parent": par, "rgb": b[p:p + 3].hex(), "type": b[p + 3]}; p += 4
@@ -181,6 +200,7 @@ DECODERS = {
 
 def decode(s2c, b):
     """dict of fields, None if no decoder, {"error": ...} if the bytes do not fit."""
+    if len(b) < 2: return None
     f = DECODERS.get(f"{'S2C' if s2c else 'C2S'} 0x{int.from_bytes(b[:2], 'big'):04x}")
     if f is None: return None
     try:

@@ -25,7 +25,9 @@ LOCAL = os.path.join(HERE, "capq.local.json")   # optional per-machine defaults 
 sys.path.insert(0, HERE)
 import decoders  # noqa: E402
 
-CFG = {"logs": os.path.join(HERE, "..", "logs"), "cache": os.path.join(HERE, "cache"), "client_db": None, "game_files": None}
+DEFAULTS = {"logs": os.path.join(HERE, "..", "logs"), "cache": os.path.join(HERE, "cache"),
+            "client_db": None, "game_files": None}
+CFG = dict(DEFAULTS)
 
 
 def read_json(p):
@@ -48,13 +50,16 @@ def read_cache(p, built_from):
 
 
 def write_cache(p, built_from, v):
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p + '.tmp', 'wb') as f: marshal.dump((built_from, v), f)
-    os.replace(p + '.tmp', p)   # an interrupted write never leaves a half cache behind
+    d = os.path.dirname(p)
+    if d: os.makedirs(d, exist_ok=True)
+    tmp = f"{p}.{os.getpid()}.tmp"
+    with open(tmp, 'wb') as f: marshal.dump((built_from, v), f)
+    os.replace(tmp, p)   # an interrupted write never leaves a half cache behind
 
 
 def configure(args):
-    """Fill CFG from capq.local.json, then from --logs/--cache/--client-db/--game-files (removed from args)."""
+    """Fill CFG from defaults, capq.local.json, then --logs/--cache/--client-db/--game-files (removed from args)."""
+    CFG.clear(); CFG.update(DEFAULTS)
     if os.path.exists(LOCAL):
         for k, v in read_json(LOCAL).items():
             CFG[k] = os.path.normpath(os.path.join(HERE, v)) if v else None
@@ -156,14 +161,18 @@ def areas():
 class Session:
     def __init__(self, name):
         if name.endswith('.jsonl'):
-            self.logs, name = os.path.dirname(os.path.abspath(name)), os.path.basename(name)[:-6]
+            self.logs, self.name = os.path.dirname(os.path.abspath(name)), os.path.basename(name)[:-6]
         else:
             if re.search(r"[/\\]|\.\.", name): raise SystemExit(f"session {name!r}: a name, or a path to its .jsonl")
             self.logs = CFG['logs']
-        self.name = name if name.startswith('capture-') else 'capture-' + name
+            direct = os.path.join(self.logs, name + '.jsonl')
+            self.name = name if name.startswith('capture-') or os.path.exists(direct) else 'capture-' + name
         base = os.path.join(self.logs, self.name)
         if not os.path.exists(base + '.jsonl'): raise SystemExit(f"no {base}.jsonl")
-        self.files = [base + '.jsonl'] + [f"{base}-part{i}.jsonl" for i in range(2, 100) if os.path.exists(f"{base}-part{i}.jsonl")]
+        pat = re.compile(re.escape(self.name) + r"-part(\d+)\.jsonl$")
+        extra = sorted((int(m.group(1)), os.path.join(self.logs, f))
+                       for f in os.listdir(self.logs) if (m := pat.fullmatch(f)))
+        self.files = [base + '.jsonl'] + [p for _, p in extra]
         self.off = video_offset(base)
         self.recs = self._load()
 
@@ -176,7 +185,10 @@ class Session:
 
     def vt(self, t):
         if self.off is None: return '--:--'
-        s = t + self.off; return f"{int(s // 60):02d}:{s % 60:06.3f}"
+        ms = round((t + self.off) * 1000)
+        if ms < 0: return '--:--'
+        mins, rem = divmod(ms, 60000); sec, msec = divmod(rem, 1000)
+        return f"{mins:02d}:{sec:02d}.{msec:03d}"
 
     def zones(self):
         return zones(self.recs, areas())
@@ -188,11 +200,16 @@ def load(files):
     for part, f in enumerate(files, 1):
         with open(f, encoding='utf-8') as lines:
             for line in lines:
-                try: r = json.loads(line)
-                except ValueError: bad += 1; continue   # e.g. the last line, cut off when the recorder died
-                if 'hex' not in r: continue
-                b = bytes.fromhex(r['hex'])
-                out.append((part, r['seq'], r['t'] / 1000, r['dir'] == 'S2C', r['conn'], int.from_bytes(b[:2], 'big') if len(b) >= 2 else -1, b))
+                if not line.strip(): continue
+                try:
+                    r = json.loads(line)
+                    if not isinstance(r, dict): bad += 1; continue
+                    if 'hex' not in r: continue
+                    b = bytes.fromhex(r['hex'])
+                    out.append((part, r['seq'], r['t'] / 1000, r['dir'] == 'S2C', r['conn'],
+                                int.from_bytes(b[:2], 'big') if len(b) >= 2 else -1, b))
+                except (ValueError, TypeError, KeyError):
+                    bad += 1; continue   # e.g. the last line, cut off when the recorder died
     if bad: print(f"capq: {bad} unreadable line(s) skipped", file=sys.stderr)
     return out
 
@@ -204,18 +221,20 @@ def video_offset(base):
         rs = next(o['record_start'] for o in sm.get('obs', []) if o.get('record_start'))
         p = lambda s: datetime.datetime.fromisoformat(s.replace('Z', '+00:00'))
         return (p(sm['recorder']['t0']) - p(rs)).total_seconds()
-    except (OSError, StopIteration, KeyError, ValueError):
+    except (OSError, StopIteration, KeyError, ValueError, AttributeError, TypeError):
         return None
 
 
 def zones(recs, ar):
     """One zone per instance connection that got an area info (S2C 0x001d), in order. level: as sent; own_level: the
     level that applies (sent 0 = the area's WorldAreas.AreaLevel, None if unknown)."""
-    z, login = collections.OrderedDict(), set()
+    z, login, seen_c2s = collections.OrderedDict(), set(), set()
     for part, seq, t, s2c, cn, mid, b in recs:
         if cn not in z:
             z[cn] = {'conn': cn, 'first': t, 'last': t, 'part': part, 'area': None, 'n': 0}
-            if not s2c and mid == 0x0002: login.add(cn)   # a login connection opens with C2S 0x0002
+        if not s2c and cn not in seen_c2s:
+            seen_c2s.add(cn)
+            if mid == 0x0002: login.add(cn)   # a login connection opens with C2S 0x0002
         e = z[cn]; e['last'] = t; e['n'] += 1
         if s2c and mid == 0x001d and e['area'] is None and cn not in login:
             try: a = decoders.area_info(b)
