@@ -42,7 +42,7 @@ def gate(exe):
         raise SystemExit("can't read the client process's exe path, so its build can't be checked: not attaching")
     try:
         return client_version.check(exe) | {"path": scrub_capture.scrub_local(os.path.realpath(exe))}
-    except client_version.NotVerified as exc:
+    except (client_version.NotVerified, OSError) as exc:
         raise SystemExit(str(exc))
 
 
@@ -151,6 +151,7 @@ class Records:
                 return {"rotated": None, "reason": f"can't open the next part: {exc}"}
             if self.header:
                 f.write(self.header)
+                f.flush()
             self.file.close()
             out = {"rotated": len(self.parts) + 1, "records": os.path.basename(new),
                    "finished": os.path.basename(self.parts[-1]), "count": self.count}

@@ -26,7 +26,8 @@ def sha():
 
 
 def path():
-    base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"), ".local", "share")
+    base = (os.environ.get("LOCALAPPDATA") or os.environ.get("XDG_DATA_HOME")
+            or os.path.join(os.path.expanduser("~"), ".local", "share"))
     return Path(base) / "capture-recorder" / "risk-accepted.json"
 
 
@@ -66,7 +67,10 @@ def ensure(stdin=None, out=None):
         raise SystemExit(refused)
     print(wrap(WARNING), file=out)
     print("Do you understand this risk and accept it? (yes/no): ", end="", file=out, flush=True)
-    answer = stdin.readline()
+    try:
+        answer = stdin.readline()
+    except KeyboardInterrupt:
+        raise SystemExit("Not accepted: the recorder won't run.")
     if answer == "":   # EOF: no one to answer (on Windows NUL passes isatty())
         raise SystemExit(refused)
     if answer.strip().lower() not in ("yes", "y"):
