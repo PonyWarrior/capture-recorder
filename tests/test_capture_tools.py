@@ -453,7 +453,8 @@ class Samples(unittest.TestCase):
             self.assertEqual(r2["count"], 2 + 2 + 1 + 2 + 2 + 1 + 3)
             self.assertEqual(r2["dropped"], 1 + 2 + 1 + 1 + 1)
             batch(*[rec(next(seq), 2, "S2C", b"\x00\x05\x02") for _ in range(3)],   # a new part: counts start again
-                  *[rec(next(seq), 2, "S2C", b"\x00\x27", kept=True) for _ in range(4)])   # zone changes: all kept
+                  *[rec(next(seq), 2, "S2C", b"\x00\x27", kept=True) for _ in range(4)],   # zone changes: all kept
+                  *[rec(next(seq), 2, "S2C", b"\x00\x1d\x00\x00\x00\x01\x12\x34\x00\x00") for _ in range(4)])
             records.close()
             p1, p2 = scrub_capture.session_parts(base)
             ids = [(r["conn"], r["dir"], r["hex"][:4]) for r in scrub_capture.read(p1)]
@@ -462,7 +463,7 @@ class Samples(unittest.TestCase):
             self.assertIn((2, "C2S", "000f"), ids)
             self.assertEqual(ids.count((1, "C2S", "0002")), 2)
             self.assertEqual(ids.count((2, "S2C", "0017")), 3)
-            self.assertEqual(len(scrub_capture.read(p2)), 2 + 4)
+            self.assertEqual(len(scrub_capture.read(p2)), 2 + 4 + 4)
             self.assertNotIn("Sample_Name".encode("utf-16-le").hex(), p1.read_text(encoding="utf-8"))
 
     def test_samples_needs_records(self):
@@ -811,6 +812,70 @@ class Summary(unittest.TestCase):
             scrub_capture.scrub_files([Path(f"{base}.jsonl"), Path(f"{base}-part2.jsonl")])
             self.assertNotIn("Mark_Name", Path(f"{base}.markers.txt").read_text(encoding="utf-8"))
             self.assertFalse([x for x in check_capture.check_path(Path(f"{base}.jsonl")) if x[0] == "LEAK"])
+
+    def test_markers_scrub_preserves_json_keys_and_zone_edge_cases(self):
+        import capture_summary
+
+        def area(inst, h, level, league="Standard"):
+            return (b"\x00\x1d" + inst.to_bytes(4, "big") + h.to_bytes(2, "big") + w(league) + b"\x00\x00\x00\x01"
+                    + b"\x01\x05\x00\x13" + b"\x48\x05\x00" + bytes([level]) + b"\x00\x3c\x00\x00")
+
+        def at(ms):
+            return f"2026-12-09T10:00:{ms // 1000:02d}.{ms % 1000:03d}Z"
+
+        # Learned names that collide with JSON keys ("Mark", "Tim", "Lab") or timestamp digits ("2026")
+        # must not corrupt .markers.txt, while names/local paths inside marker labels must still be caught and scrubbed.
+        chars = (b"\x00\x17\x04"
+                 + w("Mark") + w("Standard") + bytes(14)
+                 + w("Tim") + w("Standard") + bytes(14)
+                 + w("Lab") + w("Standard") + bytes(14)
+                 + w("HeroNine") + w("Standard") + bytes(14) + b"\x00\x18\x00\x00")
+        p1 = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 1, "S2C", chars),
+              rec(2, 2, "C2S", b"\x00\x0f", kept=True), rec(3, 2, "S2C", area(1, 0x1111, 10)),
+              rec(4, 2, "S2C", b"\x00\x27", kept=True),
+              rec(5, 3, "C2S", b"\x00\x0f", kept=True), rec(6, 3, "S2C", area(2, 0x2222, 20)),
+              # Late teardown packet on conn 2 AFTER zone 2 started: overlaps [t_start, t_end]
+              rec(8, 2, "S2C", b"\x12\x34")]
+        # Zone 2 continues into part 2 (multi-part zone display)
+        p2 = [rec(9, 3, "S2C", b"\x12\x34")]
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "capture-m"
+            write_jsonl(Path(f"{base}.jsonl"), p1)
+            write_jsonl(Path(f"{base}-part2.jsonl"), p2)
+            log = [{"attached": 1, "time": at(0)}, {"type": "send", "payload": {"type": "recorder", "t0": at(0)}},
+                   {"detached": 1, "time": at(30)}]
+            Path(f"{base}.log").write_text("".join(json.dumps(x) + "\n" for x in log), encoding="utf-8")
+            home = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+            Path(f"{base}.markers.txt").write_text(
+                json.dumps({"marker": 1, "time": at(7), "label": f"HeroNine at {home}/box"}) + "\n"
+                + json.dumps({"marker": 2, "time": at(25), "label": "quiet tail"}) + "\n", encoding="utf-8-sig")
+            # Before scrub: HeroNine + local path in label must be flagged LEAK
+            res = check_capture.check_path(Path(f"{base}.jsonl"))
+            self.assertTrue(any(st == "LEAK" and ".markers.txt" in t for st, t in res), res)
+            quiet(scrub_capture.scrub_files, [Path(f"{base}.jsonl"), Path(f"{base}-part2.jsonl")])
+            # Idempotent on second pass and no false-positive LEAK from Mark/Tim/Lab on JSON keys
+            second = scrub_capture.scrub_files([Path(f"{base}.jsonl"), Path(f"{base}-part2.jsonl")])
+            self.assertEqual(sum(second.values()), 0, second)
+            res2 = check_capture.check_path(Path(f"{base}.jsonl"))
+            self.assertFalse(any(st == "LEAK" and ".markers.txt" in t for st, t in res2), res2)
+            # Even with Mark/Tim/Lab actively in learned names, clean .markers.txt must not false-positive on JSON keys
+            m_raw = Path(f"{base}.markers.txt").read_text(encoding="utf-8")
+            live_res = check_capture.pii([], {}, texts={"capture-m.markers.txt": m_raw}, names={"Mark", "Tim", "Lab"})
+            self.assertFalse(any(st == "LEAK" for st, _ in live_res), live_res)
+            sm = capture_summary.summarize(Path(f"{base}.jsonl"))
+            # Both markers survived scrubbing; marker 1 (t=7, during conn 2 overlap) is ONLY in zone 2,
+            # and marker 2 (t=25, past last record t=9) is still in zone 2.
+            self.assertEqual([m["marker"] for m in sm["markers"]], [1, 2])
+            self.assertNotIn("HeroNine", sm["markers"][0]["label"])
+            self.assertNotIn(home, sm["markers"][0]["label"])
+            self.assertEqual([z["markers"] for z in sm["zones"]], [[], [1, 2]])
+            text = capture_summary.session_text(sm)
+            self.assertIn("part 1-2", text)
+        # Malformed compact wide string in 0x001d returns None cleanly
+        self.assertIsNone(capture_summary.area(b"\x00\x1d\x00\x00\x00\x01\x11\x11\x00\x01\x99"))
+        # Marker video time works from ISO timestamp even without t0
+        obs = [{"obs": "start", "record_start": "2026-12-09T09:59:58.000Z"}]
+        self.assertEqual(capture_summary.video_time(obs, None, None, iso="2026-12-09T10:00:01.005Z"), "0:00:03.005")
 
 
 class Scripts(unittest.TestCase):

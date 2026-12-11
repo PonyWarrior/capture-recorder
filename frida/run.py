@@ -106,8 +106,10 @@ class Records:
             return True
         key = (self.kinds.get(rec["conn"]), rec["dir"], mid)
         self.seen[key] = self.seen.get(key, 0) + 1
-        # S2C 0x0027 (zone change) always: the summary's zone changes line the capture up with a video
-        if self.seen[key] <= self.samples or keep or (rec["dir"] == "S2C" and mid == "0027"):
+        # S2C 0x0027 (zone change) and instance S2C 0x001d (area) always: the zone index and video times need every zone
+        if (self.seen[key] <= self.samples or keep
+                or (rec["dir"] == "S2C" and (mid == "0027"
+                                             or (mid == "001d" and self.kinds.get(rec["conn"]) == "000f")))):
             return True
         self.dropped += 1
         return False
