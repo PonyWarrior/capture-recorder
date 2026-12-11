@@ -143,6 +143,11 @@ class Session(unittest.TestCase):
             self.assertIn(f"?{capq.H(MONSTER + '@5'):08x}", self.run_cli("ents"))
             self.run_cli("win", "0", "10")
         self.assertIn("no names from --client-db", err.getvalue())
+        self.args = self.args[:4] + ["--game-files", notdb]   # same for a --game-files that is not a zip
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIn(f"?{capq.H(MONSTER + '@5'):08x}", self.run_cli("ents"))
+            self.run_cli("win", "0", "10")
+        self.assertIn("no names from --game-files", err.getvalue())
 
     def test_bad_input(self):
         logs = self.args[1]
