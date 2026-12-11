@@ -175,6 +175,9 @@ class Session(unittest.TestCase):
             self.assertEqual(capq.main(["20000101-000000", "find", *self.args]), 2)
             self.assertEqual(capq.main(["20000101-000000", "win", "a", "b", *self.args]), 2)
         with self.assertRaises(SystemExit): capq.main(["../x", "zones", *self.args])
+        with open(os.path.join(logs, "capture-20000101-000000.summary.json"), "w", encoding="utf-8") as f:
+            json.dump({"recorder": {"t0": None}, "obs": [{"record_start": "2000-01-01T00:00:08Z"}]}, f)   # .log lost
+        self.assertIn("video --:--", self.run_cli("zones"))
 
     def test_cache(self):
         self.assertIn("7 records", self.run_cli("zones"))

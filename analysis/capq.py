@@ -204,7 +204,7 @@ def video_offset(base):
         rs = next(o['record_start'] for o in sm.get('obs', []) if o.get('record_start'))
         p = lambda s: datetime.datetime.fromisoformat(s.replace('Z', '+00:00'))
         return (p(sm['recorder']['t0']) - p(rs)).total_seconds()
-    except (OSError, StopIteration, KeyError, ValueError):
+    except (OSError, StopIteration, KeyError, ValueError, AttributeError, TypeError):
         return None
 
 
