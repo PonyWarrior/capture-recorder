@@ -56,7 +56,7 @@ OK    identifiable info scrubbed (8 records, 4 chat)
 | `OK` | the check passed | nothing |
 | `WAIT` | something isn't recorded yet (no login, no game connection, no zone change, no traffic both ways) | while recording: play on (log in, walk, change area) and check again. After the stop: the capture is incomplete |
 | `LEAK` | the capture holds what it must not: a secret that wasn't redacted, or identifiable information the scrubber would still change (names, chat, a character list not scrubbed, a learned name or your home folder in a text file) | delete the capture (the launcher offers to). For names only, `scrub_capture.py` on all parts and check again |
-| `UNVERIFIED` | the capture's header names a client build newer than every build in `verified-versions.json` and not listed: its scrubbing was never checked on that build | don't use or share it; see [Validating a new game version](new-game-version.md) |
+| `UNVERIFIED` | the capture's header names a client build newer than every build in `verified-versions.json` and not listed: its scrubbing was never checked on that build. A header whose build can't be compared (no link time) or read (damaged, missing fields) is UNVERIFIED too | don't use or share it; see [Validating a new game version](new-game-version.md) |
 
 The first line is always the client build from the capture's header: `client build verified: <version>` (listed),
 `client build not newer than verified <version>` (a past build), or `no client build in the capture header` (a capture

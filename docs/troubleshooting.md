@@ -39,7 +39,7 @@ The launcher's messages are in quotes; the `run.py` and script messages are as t
 | `The recorder ended by itself (crashed or was killed, see ...err.txt)` | `run.py` died | what was recorded is kept and scrubbed by the launcher; check it |
 | `The recorder did not stop in 10 minutes and was killed before its final scrub` | a very long session | a name learned late may be left in earlier records: run `scrub_capture.py` on all parts, then `check_capture.py` |
 | `Nothing was recorded (the game was never started, or the recorder failed).` | no records file | read the lines it shows from `.err.txt` |
-| `This capture is not from a verified client build (UNVERIFIED above)` | the header names a newer, unlisted build | don't use or share it |
+| `This capture is not from a verified client build (UNVERIFIED above)` | the header names a newer, unlisted build, or its build info is missing a link time or can't be read | don't use or share it |
 | `Some checks never passed (see WAIT lines): the capture may be incomplete.` | e.g. no zone change happened | fine for a short test; otherwise record again |
 
 ## Manual `run.py`

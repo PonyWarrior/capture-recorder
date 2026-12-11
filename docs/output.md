@@ -31,7 +31,8 @@ process `run.py` attached to:
 
 (one line in the file). `game_version` is `null` for a build that isn't listed but isn't newer than the newest listed
 one; then `not_newer_than` names that build. `path` has your home folder and user name replaced. Captures made
-before the version check have no header.
+before the version check have no header. A header line whose `client` can't be read (null, not an object, no
+SHA-256 or link time) is not taken for "no header": `check_capture.py` says UNVERIFIED.
 
 Every other line is one message:
 

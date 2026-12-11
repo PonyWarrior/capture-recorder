@@ -20,7 +20,7 @@ import scrub_capture
 OPENERS = {0x0002: "login", 0x000F: "instance"}   # as capture_decode.py
 
 
-def pii(recs, kind, texts=None, context=(), names=()):
+def pii(recs, kind, texts=None, context=(), names=(), header_path=None):
     """[(status, text)]: what scrub_capture.py would still change (a dry run), chat records without their scrub mark,
     and names learned from the capture found in the text files (texts: {file name: content}). names: already learned
     from the session's other parts (main() streams them; their records then come as slim context)."""
@@ -51,13 +51,18 @@ def pii(recs, kind, texts=None, context=(), names=()):
             out.append(("LEAK", f"{name}: {len(hits)} names learned from the capture; run scrub_capture.py"))
         if name.endswith(scrub_capture.LOCAL) and scrub_capture.local_hits(text):
             out.append(("LEAK", f"{name}: this PC's home folder or user name; run scrub_capture.py"))
+    if header_path:
+        if scrub_capture.text_hits(header_path, s.names):
+            out.append(("LEAK", "capture header path: name learned from the capture; run scrub_capture.py"))
+        if scrub_capture.local_hits(header_path):
+            out.append(("LEAK", "capture header path: this PC's home folder or user name; run scrub_capture.py"))
     if not out:
         n = sum("scrubbed" in r for r in recs)
         out.append(("OK", f"identifiable info scrubbed ({n} records, {len(chat)} chat)"))
     return out
 
 
-def check(recs, texts=None, context=(), names=(), total=None):
+def check(recs, texts=None, context=(), names=(), total=None, header_path=None):
     """[(status, text)] for the records of one capture, or of one part of a session (run.py --rotate-file) with the
     session's other parts as context: connection kinds and the "recorded yet" checks (WAIT) use the whole session;
     redaction and scrubbing (LEAK) checks look only at this part's records."""
@@ -117,7 +122,8 @@ def check(recs, texts=None, context=(), names=(), total=None):
         need(z, "zone change recorded", "a second game connection without a 0x0027 before it")
     else:
         out.append(("WAIT", "no zone change yet (change area once)"))
-    return out + pii([r for r in recs if r["seq"] in mine], kind, texts, [r for r in recs if r["seq"] not in mine], names)
+    return out + pii([r for r in recs if r["seq"] in mine], kind, texts, [r for r in recs if r["seq"] not in mine],
+                     names, header_path=header_path)
 
 
 def slim(path, scrubber, count):
@@ -153,7 +159,9 @@ def check_path(path):
     stem = str(path.with_suffix(""))
     texts = {Path(stem + e).name: Path(stem + e).read_text(encoding="utf-8", errors="replace")
              for e in scrub_capture.SIBLINGS if Path(stem + e).exists()}
-    return [client(scrub_capture.header(path))] + check(recs, texts, context, s.names, n[0])
+    head = scrub_capture.header(path)
+    hp = head.get("path") if isinstance(head, dict) and isinstance(head.get("path"), str) else None
+    return [client(head)] + check(recs, texts, context, s.names, n[0], header_path=hp)
 
 
 def client(build):

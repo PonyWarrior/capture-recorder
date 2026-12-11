@@ -324,19 +324,26 @@ class Scrubber:
 
 
 def is_header(r):
-    return "client" in r and "seq" not in r
+    return isinstance(r, dict) and "client" in r and "seq" not in r
 
 
 def header(path):
     """The client build in a capture file's header (run.py writes {"client": ...} as each part's first line;
-    client_version.py), or None: no header (recorded before the version check)."""
+    client_version.py), or None: no header (recorded before the version check). A header line whose "client" value
+    is not a dict returns {} so check_capture flags it UNVERIFIED instead of treating it as headerless."""
+    line = ""
     with open(path, encoding="utf-8") as f:
-        line = f.readline()
+        for raw in f:
+            if raw.strip():
+                line = raw
+                break
     try:
         first = json.loads(line)
     except json.JSONDecodeError:
         return None
-    return first["client"] if isinstance(first, dict) and is_header(first) else None
+    if not is_header(first):
+        return None
+    return first["client"] if isinstance(first["client"], dict) else {}
 
 
 def read(path):
@@ -448,6 +455,11 @@ def scrub_files(paths, scrubber=None, context=None, texts=True):
         head = header(p)
         with open(tmp, "w", encoding="utf-8") as f:
             if head is not None:
+                if isinstance(head, dict) and isinstance(head.get("path"), str):
+                    cleaned = scrub_local(scrub_text(head["path"], s.names))
+                    if cleaned != head["path"]:
+                        head = head | {"path": cleaned}
+                        changed["header"] += 1
                 f.write(json.dumps({"client": head}) + "\n")
             for r in records(p):
                 for rule, did in s.scrub(r).items():

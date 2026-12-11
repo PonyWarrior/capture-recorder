@@ -33,7 +33,7 @@ if ($LASTEXITCODE -ne 0) {
 Say '      OK' Green
 
 # The risk warning (README.md), asked once: only yes goes on (consent.py; run.py refuses until it was accepted)
-& python (Join-Path $here 'consent.py')
+& { $ErrorActionPreference = 'Continue'; & python (Join-Path $here 'consent.py') }
 if ($LASTEXITCODE -ne 0) { Quit 'The risk was not accepted: nothing was recorded.' }
 
 Say '[2/4] Checking that the recorder fits this game version ...'
@@ -44,7 +44,7 @@ $given = $Exe
 while ($true) {
     $pickArgs = @('--find') + @($given | Where-Object { $_ }) + @(if (-not $given) { $running | ForEach-Object { '--running'; $_ } })
     $found = @(Py (Join-Path $here 'client_version.py') @pickArgs)
-    if ($LASTEXITCODE -eq 0) { $exe = $found[-1]; break }
+    if ($LASTEXITCODE -eq 0 -and $found) { $exe = $found[-1]; break }
     $found | ForEach-Object { Say "      $_" Yellow }
     $given = (Read-Host 'Paste the full path of the game exe (or its install folder) to record').Trim('" ')
 }

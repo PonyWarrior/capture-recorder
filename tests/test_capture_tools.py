@@ -1029,6 +1029,78 @@ class ClientVersion(unittest.TestCase):
                                                                                   "link_time": "0x6c000000"})
         self.assertEqual(check_capture.status(check_capture.check_path(f)), 1)
 
+    def test_zero_or_invalid_link_time_and_malformed_headers_fail_closed(self):
+        e = VERIFIED_CLIENT | {"verified": "2026-12-11"}
+        # TimeDateStamp == 0 (/Brepro / stripped header) or negative hex must never count as a past build
+        for bad_lt in ("0x00000000", "0x0", "-0x1", "0x100000000"):
+            with self.assertRaises(client_version.NotVerified):
+                client_version.verify(VERIFIED_CLIENT | {"sha256": "ab" * 32, "link_time": bad_lt}, [e])
+        # identify() turns PE TimeDateStamp == 0 into link_time=None and always closes the PE handle
+        closed = []
+
+        class FakePE:
+            FILE_HEADER = types.SimpleNamespace(TimeDateStamp=0)
+
+            def parse_data_directories(self, *a):
+                pass
+
+            def close(self):
+                closed.append(True)
+
+        zero_exe = Path(self.dir.name) / "zero.exe"
+        zero_exe.write_bytes(b"MZ0")
+        import pefile
+        with unittest.mock.patch.object(pefile, "PE", lambda *a, **kw: FakePE()):
+            info = client_version.identify(zero_exe)
+        self.assertIsNone(info["link_time"])
+        self.assertEqual(closed, [True])
+        # Malformed headers must report UNVERIFIED (never crash or pass as headerless OK)
+        f = Path(self.dir.name) / "capture-bad-hdr.jsonl"
+        p1 = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 1, "S2C", b"\x00\x04", kept=True),
+              rec(2, 1, "S2C", b"\x00\x16", kept=True), rec(3, 2, "C2S", b"\x00\x0f", kept=True),
+              rec(4, 2, "C2S", b"\x00\x0e", kept=True), rec(5, 2, "S2C", b"\x12\x34\xaa"),
+              rec(6, 2, "C2S", b"\x01\x00\xbb"), rec(7, 2, "S2C", b"\x00\x27", kept=True),
+              rec(8, 3, "C2S", b"\x00\x0f", kept=True)]
+        body = "".join(json.dumps(r) + "\n" for r in p1)
+        for hdr in ('{"client": null}\n', '{"client": {}}\n', '{"client": "bad"}\n',
+                    '\n' + json.dumps({"client": VERIFIED_CLIENT | {"sha256": "ef" * 32,
+                                                                    "link_time": "0x6c000000"}}) + "\n"):
+            f.write_text(hdr + body, encoding="utf-8")
+            self.assertEqual(check_capture.status(check_capture.check_path(f)), 3, hdr)
+
+    def test_header_path_scrubbed_and_checked(self):
+        # Header path leaking a learned name or local home folder is flagged LEAK and fixed by scrub_capture.
+        f = Path(self.dir.name) / "capture-hdr-pii.jsonl"
+        home = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+        char_list = b"\x00\x17\x01" + w("SecretHero") + w("Standard") + bytes(14) + b"\x00\x18\x00\x00"
+        recs = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 1, "S2C", char_list)]
+        hdr = VERIFIED_CLIENT | {"path": f"{home}/Games/SecretHero/PathOfExileSteam.exe"}
+        write_jsonl(f, recs, hdr)
+        res = check_capture.check_path(f)
+        self.assertTrue(any(st == "LEAK" and "capture header path: name" in t for st, t in res), res)
+        self.assertTrue(any(st == "LEAK" and "capture header path: this PC" in t for st, t in res), res)
+        quiet(scrub_capture.scrub_files, [f])
+        cleaned_path = scrub_capture.header(f)["path"]
+        self.assertNotIn("SecretHero", cleaned_path)
+        self.assertNotIn(home, cleaned_path)
+        res2 = check_capture.check_path(f)
+        self.assertFalse(any(st == "LEAK" for st, _ in res2), res2)
+
+    def test_relative_folder_and_missing_exe_gate(self):
+        d = Path(self.dir.name)
+        exe = self.install(d / "rel")
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(Path(exe).parent)
+            got = client_version.game_exe(".")
+            self.assertTrue(os.path.dirname(got))
+            self.assertEqual(os.path.realpath(got), os.path.realpath(exe))
+        finally:
+            os.chdir(old_cwd)
+        sys.modules.setdefault("frida", types.ModuleType("frida"))
+        import run
+        with self.assertRaises(SystemExit):
+            run.gate(str(d / "does-not-exist.exe"))
 
 class Consent(unittest.TestCase):
     """The risk warning: asked on the first run, only yes goes on and is kept, then never asked again."""
@@ -1064,6 +1136,15 @@ class Consent(unittest.TestCase):
                 self.ask(answer)
             self.assertTrue(cm.exception.code)   # nonzero
             self.assertFalse(consent.path().exists())
+
+        # KeyboardInterrupt at the prompt exits cleanly without saving consent
+        class InterruptTty(self.Tty):
+            def readline(self, *a):
+                raise KeyboardInterrupt
+        with self.assertRaises(SystemExit) as cm:
+            consent.ensure(InterruptTty(), io.StringIO())
+        self.assertTrue(cm.exception.code)
+        self.assertFalse(consent.path().exists())
 
     def test_second_run_doesnt_ask(self):
         self.ask("y\n")
