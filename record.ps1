@@ -1,28 +1,10 @@
 # Capture recorder launcher (start with "Record capture.cmd"). Checks everything first, records the official client's
 # traffic into logs\capture-<time>.*, checks the capture while you play, and stops cleanly. N = next item (a new
-# part), C = check, S = stop. See README.md. -Exe <path to PathOfExileSteam.exe or PathOfExile.exe> skips the search.
-param([string]$Exe)
+# part), C = check, S = stop. See README.md. -Exe (or -Game) <the game's exe or its install folder>: the install to
+# record; without it, the game running now, else the only install found (several: you are asked to pick).
+param([Alias('Game')][string]$Exe)
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
-
-# The game's exe: -Exe, else every Steam library (registry + libraryfolders.vdf), else the standalone install.
-function Find-GameExe {
-    $roots = @()
-    try { $roots += (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction Stop).SteamPath } catch {}
-    foreach ($r in @($roots)) {
-        $vdf = Join-Path $r 'steamapps\libraryfolders.vdf'
-        if (Test-Path $vdf) {
-            $roots += Select-String -Path $vdf -Pattern '"path"\s+"([^"]+)"' | ForEach-Object { $_.Matches[0].Groups[1].Value -replace '\\\\', '\' }
-        }
-    }
-    $cands = @($roots | Where-Object { $_ } | ForEach-Object { Join-Path $_ 'steamapps\common\Path of Exile\PathOfExileSteam.exe' })
-    foreach ($pf in ${env:ProgramFiles(x86)}, $env:ProgramFiles) {
-        if ($pf) { $cands += Join-Path $pf 'Grinding Gear Games\Path of Exile\PathOfExile.exe' }
-    }
-    $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
-}
-$exeDefault = if ($Exe) { $Exe } else { Find-GameExe }
-$procName = if ($exeDefault) { Split-Path $exeDefault -Leaf } else { 'PathOfExileSteam.exe' }
 $logs = Join-Path $here 'logs'
 $host.UI.RawUI.WindowTitle = 'Capture recorder'
 
@@ -51,15 +33,23 @@ if ($LASTEXITCODE -ne 0) {
 Say '      OK' Green
 
 Say '[2/4] Checking that the recorder fits this game version ...'
-$exe = $exeDefault
-while (-not $exe -or -not (Test-Path $exe)) {
-    $exe = (Read-Host "$procName not found at`n  $exe`nPaste its full path").Trim('" ')
+# The install to record (client_version.py --find): -Exe, else the game running now (the build that will be
+# recorded), else the only install in the Steam libraries / standalone folders. Several or none: the user picks.
+$running = @(Get-Process PathOfExileSteam, PathOfExile -ErrorAction SilentlyContinue | ForEach-Object { $_.Path } | Where-Object { $_ })
+$given = $Exe
+while ($true) {
+    $pickArgs = @('--find') + @($given | Where-Object { $_ }) + @(if (-not $given) { $running | ForEach-Object { '--running'; $_ } })
+    $found = @(Py (Join-Path $here 'client_version.py') @pickArgs)
+    if ($LASTEXITCODE -eq 0) { $exe = $found[-1]; break }
+    $found | ForEach-Object { Say "      $_" Yellow }
+    $given = (Read-Host 'Paste the full path of the game exe (or its install folder) to record').Trim('" ')
 }
+Say "      Game: $exe"
 # only builds listed in verified-versions.json (README.md, 'Verified client versions'); run.py checks again
 $ver = @(Py (Join-Path $here 'client_version.py') $exe)
 if ($LASTEXITCODE -ne 0) {
     $ver | ForEach-Object { Say "      $_" Yellow }
-    Quit 'This client build is not verified: the recorder only records verified builds (see above).'
+    Quit 'This client build is newer than every verified build: the recorder only records verified builds (see above).'
 }
 $sigs = @(Py (Join-Path $here 'capture_sigs.py') $exe)
 $sigOk = $LASTEXITCODE -eq 0 -and @($sigs | Where-Object { $_ -match '1 match\(es\)' }).Count -eq 3 -and -not ($sigs -match 'UNKNOWN')

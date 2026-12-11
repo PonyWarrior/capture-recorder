@@ -34,12 +34,13 @@ def is_exe(device, pid, path):
 
 
 def gate(exe):
-    """The client build of this exe (the capture header) if verified-versions.json lists it, else SystemExit saying
-    what was found and what is verified. Reads the exe file only. No override (README.md, "Verified client versions")."""
+    """The client build of this exe (the capture header, with the exe's path: home folder and user name replaced) if
+    verified (listed in verified-versions.json, or not newer than the newest listed), else SystemExit saying what was
+    found and what is verified. Reads the exe file only. No override (README.md, "Verified client versions")."""
     if not exe:
         raise SystemExit("can't read the client process's exe path, so its build can't be checked: not attaching")
     try:
-        return client_version.check(exe)
+        return client_version.check(exe) | {"path": scrub_capture.scrub_local(os.path.realpath(exe))}
     except client_version.NotVerified as exc:
         raise SystemExit(str(exc))
 
@@ -183,7 +184,8 @@ class Records:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("target", help="pid, process name, or the exe's full path (only a process started from it)")
+    ap.add_argument("target", help="pid, process name (the build checked is the one that process runs), or the exe's "
+                    "full path or its install folder (only a process started from that exe)")
     ap.add_argument("scripts", nargs="+", help="JS files, loaded in order")
     ap.add_argument("--follow", action="store_true",
                     help="wait for a NEW process with this name (attach as it starts) instead of attaching to the running one")
@@ -213,6 +215,11 @@ def main():
         ap.error("--samples needs --records and K >= 0")
     if args.records:
         args.finish_rpc = "finish"   # the last batch, still queued in the script
+    if os.path.isdir(args.target):   # an install folder: its game exe
+        try:
+            args.target = client_version.game_exe(args.target)
+        except client_version.NoInstall as exc:
+            ap.error(str(exc))
 
     lock = threading.Lock()   # Frida's callbacks run on its own threads
     # Opened before --follow's wait, so a bad path fails now and not as the game starts. A records file is never appended

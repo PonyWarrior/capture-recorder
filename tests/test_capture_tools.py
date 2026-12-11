@@ -840,8 +840,9 @@ class ClientVersion(unittest.TestCase):
         with self.assertRaises(client_version.NotVerified) as cm:
             client_version.check(self.exe, [other])
         msg = str(cm.exception)
-        self.assertIn(f"client build not verified for recording: {self.exe.name}, file version none, SHA-256 {self.sha}", msg)
-        self.assertIn("3.30.0e: PathOfExileSteam.exe, file version none, SHA-256 " + "ab" * 32, msg)
+        self.assertIn("client build not verified for recording (newer than every verified build): "
+                      f"{self.exe.name}, file version none, link time none, SHA-256 {self.sha}", msg)
+        self.assertIn("3.30.0e: PathOfExileSteam.exe, file version none, link time none, SHA-256 " + "ab" * 32, msg)
         self.assertIn("Update the recorder or verify this version", msg)
         with self.assertRaises(client_version.NotVerified) as cm:
             client_version.check(self.exe, [])
@@ -854,14 +855,43 @@ class ClientVersion(unittest.TestCase):
         self.assertEqual(json.loads(run.stdout)["sha256"], self.sha)
         self.assertIn("update the recorder or verify this version", run.stderr.lower())
 
-    def test_same_version_other_hash_fails(self):
-        # same game version, exe name and file version, another hash (a hotfix or a modified exe): not verified
-        same = self.entry | {"sha256": self.sha[:-1] + ("0" if self.sha[-1] != "0" else "1")}
-        with self.assertRaises(client_version.NotVerified):
-            client_version.check(self.exe, [same])
-        # same hash, another file version: not the verified build either
+    def test_same_version_other_hash_newer_fails(self):
+        # same game version, exe name and file version, another hash and a later link time (a hotfix): not verified
+        e = VERIFIED_CLIENT | {"verified": "2026-12-11"}
+        newer = VERIFIED_CLIENT | {"sha256": "ab" * 32, "link_time": "0x6b0cc6a4"}
+        with self.assertRaises(client_version.NotVerified) as cm:
+            client_version.verify(newer, [e])
+        self.assertIn("newer than every verified build", str(cm.exception))
+        # same hash, another file version, no link time: not the verified build either
         with self.assertRaises(client_version.NotVerified):
             client_version.check(self.exe, [self.entry | {"file_version": "3.30"}])
+        # no link time at all (not a PE file): never counted as a past build
+        with self.assertRaises(client_version.NotVerified):
+            client_version.verify(VERIFIED_CLIENT | {"sha256": "ab" * 32, "link_time": None}, [e])
+
+    def test_past_builds_accepted(self):
+        # current and past builds count as verified: a 3.29.3d exe (link 0x6af26d5e), the same link time as the
+        # newest entry with another hash; the shipped list
+        for lt in ("0x6af26d5e", VERIFIED_CLIENT["link_time"]):
+            old = VERIFIED_CLIENT | {"exe": "Game.exe", "sha256": "cd" * 32, "link_time": lt}
+            self.assertEqual(client_version.verify(old), {"game_version": None, "not_newer_than": "3.30.0e"})
+        # the newest entry decides, whatever the list's order
+        older = VERIFIED_CLIENT | {"game_version": "3.29.3d", "sha256": "ef" * 32, "link_time": "0x6af26d5e",
+                                   "verified": "2026-12-08"}
+        e = VERIFIED_CLIENT | {"verified": "2026-12-11"}
+        mid = VERIFIED_CLIENT | {"sha256": "cd" * 32, "link_time": "0x6b000000"}
+        self.assertEqual(client_version.verify(mid, [e, older])["not_newer_than"], "3.30.0e")
+        with self.assertRaises(client_version.NotVerified):
+            client_version.verify(mid, [older])
+        # run.py records it, with the header saying which verified build it is not newer than
+        sys.modules.setdefault("frida", types.ModuleType("frida"))
+        import run
+        old = {k: v for k, v in VERIFIED_CLIENT.items() if k != "game_version"} | {"sha256": "cd" * 32,
+                                                                                    "link_time": "0x6af26d5e"}
+        with unittest.mock.patch.object(client_version, "identify", lambda exe: dict(old)):
+            header = run.gate("Game.exe")
+        self.assertEqual(header.pop("path"), scrub_capture.scrub_local(os.path.realpath("Game.exe")))
+        self.assertEqual(header, {"not_newer_than": "3.30.0e", "game_version": None} | old)
 
     def test_run_gate(self):
         sys.modules.setdefault("frida", types.ModuleType("frida"))
@@ -876,6 +906,67 @@ class ClientVersion(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             run.gate(None)   # the process's exe path unknown: not attached either
         self.assertIn("not attaching", str(cm.exception.code))
+
+    def install(self, lib, installdir="Path of Exile"):   # a fake Steam library holding the game (files only)
+        (Path(lib) / "steamapps" / "common" / installdir).mkdir(parents=True)
+        (Path(lib) / "steamapps" / f"appmanifest_{client_version.STEAM_APP}.acf").write_text(
+            f'"AppState"\n{{\n\t"appid"\t\t"238960"\n\t"installdir"\t\t"{installdir}"\n}}\n', encoding="utf-8")
+        exe = Path(lib) / "steamapps" / "common" / installdir / "PathOfExileSteam.exe"
+        exe.write_bytes(b"MZ")
+        return str(exe)
+
+    def test_pick_explicit_path(self):
+        d = Path(self.dir.name)
+        a, b = self.install(d / "libA"), self.install(d / "libB", "PoE")
+        # the user's exe or install folder wins over a running game and over the installs found
+        self.assertEqual(client_version.pick(a, running=[b], libraries=[d / "libA", d / "libB"], standalone=[]), a)
+        self.assertEqual(client_version.pick(str(Path(b).parent), running=[a], libraries=[], standalone=[]), b)
+        with self.assertRaises(client_version.NoInstall):   # a folder without the game
+            client_version.pick(str(d / "libA"), libraries=[], standalone=[])
+        with self.assertRaises(client_version.NoInstall):
+            client_version.pick(str(d / "nope.exe"), libraries=[], standalone=[])
+        # one install found and nothing running: that one (appmanifest's installdir, not a fixed folder name)
+        self.assertEqual(client_version.pick(libraries=[d / "libB", d / "empty"], standalone=[]), b)
+
+    def test_pick_from_process_path(self):
+        d = Path(self.dir.name)
+        a, b = self.install(d / "libA"), self.install(d / "libB")
+        # two installs, the game running from one: that one (twice: the same exe through another spelling)
+        self.assertEqual(client_version.pick(running=[b, b.upper()], libraries=[d / "libA", d / "libB"],
+                                             standalone=[]), b)
+        # run.py: the header's build and path come from the exe of the process it attaches to
+        sys.modules.setdefault("frida", types.ModuleType("frida"))
+        import run
+
+        class Device:
+            def enumerate_processes(self, pids=None, scope=None):
+                return [types.SimpleNamespace(pid=7, name="PathOfExileSteam.exe", parameters={"path": b})]
+        self.use({"game_version": "3.30.0e", "exe": "PathOfExileSteam.exe", "file_version": None, "verified": "x",
+                  "sha256": client_version.identify(b)["sha256"]})
+        header = run.gate(run.process_exe(Device(), 7))
+        self.assertEqual(header["game_version"], "3.30.0e")
+        self.assertEqual(header["path"], scrub_capture.scrub_local(os.path.realpath(b)))
+        self.assertNotIn(os.environ.get("USERPROFILE", "\0"), header["path"])
+
+    def test_pick_ambiguous_refused(self):
+        d = Path(self.dir.name)
+        a, b = self.install(d / "libA"), self.install(d / "libB")
+        with self.assertRaises(client_version.NoInstall) as cm:
+            client_version.pick(libraries=[d / "libA", d / "libB"], standalone=[])
+        self.assertIn(a, str(cm.exception))
+        self.assertIn(b, str(cm.exception))
+        self.assertIn("give the exe or install folder to record", str(cm.exception))
+        with self.assertRaises(client_version.NoInstall):   # running from two installs: no guess either
+            client_version.pick(running=[a, b], libraries=[], standalone=[])
+        with self.assertRaises(client_version.NoInstall):   # none at all
+            client_version.pick(libraries=[], standalone=[])
+        # the command line: exit 2, nothing on stdout (record.ps1 then asks); a given folder: its exe
+        found = subprocess.run([sys.executable, str(SCRIPTS / "client_version.py"), "--find", "--running", a,
+                                "--running", b], capture_output=True, text=True)
+        self.assertEqual((found.returncode, found.stdout), (2, ""), found.stderr)
+        found = subprocess.run([sys.executable, str(SCRIPTS / "client_version.py"), "--find", str(Path(a).parent)],
+                               capture_output=True, text=True)
+        self.assertEqual((found.returncode, found.stdout.strip()), (0, a), found.stderr)
 
     def test_run_refuses_unverified_exe_before_waiting(self):   # a full path: exit before the wait, no files left
         records = Path(self.dir.name) / "c.jsonl"
@@ -916,15 +1007,19 @@ class ClientVersion(unittest.TestCase):
               rec(7, 2, "S2C", b"\x00\x27", kept=True), rec(8, 3, "C2S", b"\x00\x0f", kept=True)]
         f = Path(self.dir.name) / "capture-v.jsonl"
         cases = [(VERIFIED_CLIENT, 0, "OK client build verified: 3.30.0e"),
-                 (None, 3, "UNVERIFIED no client build in the capture header"),
-                 (VERIFIED_CLIENT | {"sha256": "ef" * 32}, 3, "UNVERIFIED client build not verified")]
+                 (None, 0, "OK no client build in the capture header (recorded before the version check: a past build)"),
+                 (VERIFIED_CLIENT | {"sha256": "ef" * 32, "link_time": "0x6af26d5e"}, 0,
+                  "OK client build not newer than verified 3.30.0e"),
+                 (VERIFIED_CLIENT | {"sha256": "ef" * 32, "link_time": "0x6c000000"}, 3,
+                  "UNVERIFIED client build newer than every verified build")]
         for client, code, line in cases:
             write_jsonl(f, p1, client)
             run = subprocess.run([sys.executable, str(Path(check_capture.__file__)), str(f)], capture_output=True, text=True)
             self.assertEqual(run.returncode, code, run.stdout + run.stderr)
             self.assertIn(line, " ".join(run.stdout.split()))   # the status column is padded
         # a LEAK still wins over UNVERIFIED
-        write_jsonl(f, p1 + [rec(9, 1, "S2C", b"\x00\x16\xff")], None)
+        write_jsonl(f, p1 + [rec(9, 1, "S2C", b"\x00\x16\xff")], VERIFIED_CLIENT | {"sha256": "ef" * 32,
+                                                                                  "link_time": "0x6c000000"})
         self.assertEqual(check_capture.status(check_capture.check_path(f)), 1)
 
 

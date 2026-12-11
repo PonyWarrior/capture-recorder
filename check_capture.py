@@ -5,7 +5,8 @@ recording, and is what record.ps1 runs.)
 
 Prints one line per check: OK, WAIT (not seen yet: play on), LEAK (recorded what a capture must not
 hold, a secret or identifiable information: delete the files, or run scrub_capture.py for the identifiable
-information) or UNVERIFIED (the header's client build is not in verified-versions.json, or there is no header).
+information) or UNVERIFIED (the header's client build is newer than every build in verified-versions.json and not
+listed; a capture without a header is from before the version check, so from a past build: OK).
 Exit code: 0 all OK, 2 something still missing, 1 a LEAK, 3 UNVERIFIED (and no LEAK).
 """
 import copy
@@ -156,15 +157,19 @@ def check_path(path):
 
 
 def client(build):
-    """(status, text) for the client build in a capture's header: recorded on a verified build, else UNVERIFIED (its
-    scrubbing was never checked on that build, so the checks below can't vouch for it)."""
+    """(status, text) for the client build in a capture's header: a verified build (listed, or not newer than the
+    newest listed), else UNVERIFIED (its scrubbing was never checked on that build, so the checks below can't vouch
+    for it). No header: a capture from before the version check, so a past build."""
     if build is None:
-        return "UNVERIFIED", ("no client build in the capture header (recorded before the version check); "
-                              + client_version.HINT)
+        return "OK", "no client build in the capture header (recorded before the version check: a past build)"
     try:
         e = client_version.verify(build)
     except client_version.NotVerified:
-        return "UNVERIFIED", f"client build not verified: {client_version.describe(build)}; {client_version.HINT}"
+        return "UNVERIFIED", (f"client build newer than every verified build: {client_version.describe(build)}; "
+                              + client_version.HINT)
+    if e["game_version"] is None:
+        return "OK", (f"client build not newer than verified {e['not_newer_than']} "
+                      f"({client_version.describe(build)})")
     return "OK", f"client build verified: {e['game_version']} ({client_version.describe(build)})"
 
 

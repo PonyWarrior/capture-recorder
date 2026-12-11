@@ -1,16 +1,24 @@
 """Is this client build one the recorder was verified on? (verified-versions.json; README.md, "Verified client versions")
 
     python client_version.py "<path>\\PathOfExileSteam.exe"     # prints the build; exit 1 if it is not verified
+    python client_version.py "<install folder>"                # the same, for the game exe in that folder
+    python client_version.py --find [<exe or folder>] [--running <exe path>]...   # which exe to record (pick())
+
+Which install: the exe or install folder the user gives, else the game process running now, else the only install
+found (Steam libraryfolders.vdf + appmanifest, standalone). Several and no way to tell: exit 2, the user picks.
 
 Reads the exe file only: it never starts the game or attaches to it. A build is its exe's SHA-256 and file version
 (the official exe has no version resource: its file version is null). The hooks sit in the exe itself, so no other
-file is hashed. run.py refuses to attach to a build that is not listed, record.ps1 stops before starting the
-recorder, and check_capture.py flags a capture whose header names one (UNVERIFIED). There is no override: a new
+file is hashed. Listed builds and builds not newer than the newest listed one (by PE link time) are accepted: the
+check is for future releases. run.py refuses to attach to a newer, unlisted build, record.ps1 stops before starting
+the recorder, and check_capture.py flags a capture whose header names one (UNVERIFIED). There is no override: a new
 build gets an entry once it was verified.
 """
+import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -19,7 +27,15 @@ HINT = 'update the recorder or verify this version (see README.md, "Verified cli
 _seen = {}   # (path, size, mtime) -> identify(): run.py checks the exe before the wait and again at the attach
 
 
+GAME_EXES = ("PathOfExileSteam.exe", "PathOfExile.exe")   # Steam, standalone
+STEAM_APP = "238960"
+
+
 class NotVerified(Exception):
+    pass
+
+
+class NoInstall(Exception):
     pass
 
 
@@ -55,35 +71,138 @@ def load(path=None):
 
 
 def describe(b):
-    return f"{b['exe']}, file version {b.get('file_version') or 'none'}, SHA-256 {b['sha256']}"
+    return (f"{b['exe']}, file version {b.get('file_version') or 'none'}, link time {b.get('link_time') or 'none'}, "
+            f"SHA-256 {b['sha256']}")
+
+
+def link(b):
+    try:
+        return int(b.get("link_time"), 16)
+    except (TypeError, ValueError):
+        return None
 
 
 def verify(build, entries=None):
-    """The entry that verifies this build (same SHA-256 and file version), else NotVerified saying what was found and
-    what is verified."""
+    """The entry that verifies this build (same SHA-256 and file version), else, for a build not newer than the newest
+    verified one (PE link time: the official exe has no version resource), {"game_version": None, "not_newer_than":
+    that entry's game version}: current and past builds count as verified, only newer ones need a check. Else
+    NotVerified saying what was found and what is verified."""
     entries = load() if entries is None else entries
     for e in entries:
         if e["sha256"].lower() == build["sha256"].lower() and e.get("file_version") == build.get("file_version"):
             return e
-    lines = [f"client build not verified for recording: {describe(build)}", "verified builds:"]
+    newest = max((e for e in entries if link(e) is not None), key=link, default=None)
+    if newest and link(build) is not None and link(build) <= link(newest):
+        return {"game_version": None, "not_newer_than": newest["game_version"]}
+    lines = [f"client build not verified for recording (newer than every verified build): {describe(build)}",
+             "verified builds:"]
     lines += [f"  {e['game_version']}: {describe(e)} (verified {e['verified']})" for e in entries] or ["  none"]
     lines.append(HINT[0].upper() + HINT[1:] + ".")
     raise NotVerified("\n".join(lines))
 
 
 def check(exe, entries=None):
-    """identify() + verify(): the capture header's "client" (the build and its game version), else NotVerified."""
+    """identify() + verify(): the capture header's "client" (the build, its game version if listed, else which
+    verified build it is not newer than), else NotVerified."""
     build = identify(exe)
-    return {"game_version": verify(build, entries)["game_version"]} | build
+    e = verify(build, entries)
+    return {k: e[k] for k in ("game_version", "not_newer_than") if k in e} | build
+
+
+def game_exe(path):
+    """The game exe the user gave: the exe itself, or its install folder (holding exactly one of GAME_EXES)."""
+    p = Path(path)
+    if p.is_dir():
+        found = [p / n for n in GAME_EXES if (p / n).is_file()]
+        if len(found) != 1:
+            raise NoInstall(f"{p}: {'more than one' if found else 'no'} game exe ({', '.join(GAME_EXES)}) in this "
+                            "folder: give the exe itself")
+        return str(found[0])
+    if not p.is_file():
+        raise NoInstall(f"{p}: no such exe or install folder")
+    return str(p)
+
+
+def steam_libraries():
+    """Steam's library folders: its own folder (registry) and those in steamapps/libraryfolders.vdf."""
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as k:
+            steam = winreg.QueryValueEx(k, "SteamPath")[0]
+    except (ImportError, OSError):
+        return []
+    libs = [steam]
+    vdf = Path(steam) / "steamapps" / "libraryfolders.vdf"
+    if vdf.is_file():
+        libs += [m.replace("\\\\", "\\") for m in
+                 re.findall(r'"path"\s+"([^"]+)"', vdf.read_text(encoding="utf-8", errors="replace"))]
+    return libs
+
+
+def installs(libraries=None, standalone=None):
+    """The game's installs on this machine: Steam libraries with its appmanifest (its installdir), then the
+    standalone install folders. Each exe once (links and junctions resolved)."""
+    found = []
+    for lib in steam_libraries() if libraries is None else libraries:
+        acf = Path(lib) / "steamapps" / f"appmanifest_{STEAM_APP}.acf"
+        if acf.is_file():
+            m = re.search(r'"installdir"\s+"([^"]+)"', acf.read_text(encoding="utf-8", errors="replace"))
+            found.append(Path(lib) / "steamapps" / "common" / (m.group(1) if m else "Path of Exile") / GAME_EXES[0])
+    if standalone is None:
+        standalone = [Path(d) / "Grinding Gear Games" / "Path of Exile"
+                      for d in (os.environ.get("ProgramFiles(x86)"), os.environ.get("ProgramFiles")) if d]
+    found += [Path(d) / GAME_EXES[1] for d in standalone]
+    return unique(str(p) for p in found if p.is_file())
+
+
+def unique(paths):
+    seen, out = set(), []
+    for p in paths:
+        key = os.path.normcase(os.path.realpath(p))
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out
+
+
+def pick(given=None, running=(), libraries=None, standalone=None):
+    """The exe of the install to record: the one the user gave (exe or install folder), else the game running now
+    (the build that will be recorded), else the only install found. Several and no way to tell: NoInstall, never a
+    guess."""
+    if given:
+        return game_exe(given)
+    procs = unique(p for p in running if p)
+    if len(procs) == 1:
+        return procs[0]
+    ask = "give the exe or install folder to record (record.ps1 -Exe, run.py <exe or folder>)"
+    if procs:
+        raise NoInstall("the game runs from several installs:\n" + "".join(f"  {p}\n" for p in procs) + ask)
+    found = installs(libraries, standalone)
+    if len(found) == 1:
+        return found[0]
+    if found:
+        raise NoInstall("several installs of the game found:\n" + "".join(f"  {p}\n" for p in found) + ask)
+    raise NoInstall("no install of the game found (Steam libraries, standalone): " + ask)
 
 
 def main():
-    if len(sys.argv) != 2:
-        raise SystemExit(__doc__)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("exe", nargs="?", help="the game exe or its install folder")
+    ap.add_argument("--find", action="store_true", help="print the exe to record (pick()) instead of checking it")
+    ap.add_argument("--running", action="append", default=[], help="the exe path of a running game process")
+    args = ap.parse_args()
     try:
-        print(json.dumps(check(sys.argv[1]), indent=1))
+        exe = pick(args.exe, args.running) if args.find or not args.exe else game_exe(args.exe)
+    except NoInstall as exc:
+        print(exc, file=sys.stderr)
+        return 2
+    if args.find:
+        print(exe)
+        return 0
+    try:
+        print(json.dumps(check(exe) | {"path": exe}, indent=1))
     except NotVerified as exc:
-        print(json.dumps(identify(sys.argv[1]), indent=1))   # the fields a new entry needs (README)
+        print(json.dumps(identify(exe) | {"path": exe}, indent=1))   # the fields a new entry needs (README)
         print(exc, file=sys.stderr)
         return 1
     return 0
