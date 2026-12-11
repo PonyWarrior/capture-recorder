@@ -208,20 +208,22 @@ def areas():
 
 class Session:
     def __init__(self, name):
-        if name.lower().endswith('.jsonl'):
+        path = name.lower().endswith('.jsonl'); ext = name[-6:] if path else '.jsonl'
+        if path:
             self.logs, name = os.path.dirname(os.path.abspath(name)), os.path.basename(name)[:-6]
         else:
             if re.search(r"[/\\]|\.\.", name): raise SystemExit(f"session {name!r}: a name, or a path to its .jsonl")
             self.logs = CFG['logs']
         if m := re.fullmatch(r'(.+)-part\d+', name):   # a later part: load its whole session
             print(f"capq: {name} is a part of {m[1]}: loading the whole session", file=sys.stderr); name = m[1]
-        self.name = name if name.startswith('capture-') else 'capture-' + name
+        self.name = name if path or name.startswith('capture-') else 'capture-' + name   # a path keeps its name (cap.jsonl)
         base = os.path.join(self.logs, self.name)
-        if not os.path.exists(base + '.jsonl'): raise SystemExit(f"no {base}.jsonl")
+        ext = next((e for e in (ext, '.jsonl') if os.path.exists(base + e)), ext)   # a part's case may differ
+        if not os.path.exists(base + ext): raise SystemExit(f"no {base}{ext}")
         rx = re.compile(re.escape(self.name) + r'-part(\d+)\.jsonl')   # as scrub_capture.session_parts
         more = dict(sorted((int(m[1]), os.path.join(self.logs, f)) for f in os.listdir(self.logs) if (m := rx.fullmatch(f))))
         more.pop(1, None)   # part 1 is the .jsonl without a number
-        self.parts = [(1, base + '.jsonl')] + sorted(more.items())   # (part number as recorded, path)
+        self.parts = [(1, base + ext)] + sorted(more.items())   # (part number as recorded, path)
         self.files = [f for _, f in self.parts]
         gaps = [f"{a + 1}" if b - a == 2 else f"{a + 1}-{b - 1}" for (a, _), (b, _) in zip(self.parts, self.parts[1:]) if b - a > 1]
         if gaps: print(f"capq: {self.name}: part(s) {', '.join(gaps[:10])}{' ...' if len(gaps) > 10 else ''} missing", file=sys.stderr)
@@ -402,9 +404,9 @@ def main(argv):
                   f"area {area} {e['aname'][0]} ({e['aname'][1]}) lvl {lv} msgs {e['n']}")
     elif cmd == 'ents':
         flt = args[0] if args else ''; N = names(); live, done, last = {}, [], {}
-        for part, seq, t, s2c, cn, mid, b, _ in sel:
+        for part, seq, t, s2c, cn, mid, b, nz in sel:
             last[cn] = t
-            if (s2c and mid == 0x001d) or (not s2c and mid == 0x000f):   # the zone ends: so does what is still in it
+            if not nz and ((s2c and mid == 0x001d) or (not s2c and mid == 0x000f)):   # as zones()   # the zone ends: so does what is still in it
                 for k in [k for k in live if k[0] == cn]:
                     v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], t, v[2], v[3], 'zone end']))
             if s2c and mid == 0x02cb and len(b) >= 16:

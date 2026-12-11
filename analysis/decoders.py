@@ -68,6 +68,7 @@ def area_info(b):
             n, i = cu(b, i)
             for _ in range(n):
                 k, i = cu(b, i); v, i = ci(b, i); stats.append((k, v))
+        if i > len(b): raise IndexError   # a skipped section ran past the end: no stats
         out["stats"] = stats
     except (IndexError, struct.error):
         pass
@@ -127,6 +128,7 @@ def rotation(b):
 
 def _item(b, o):
     ln = struct.unpack_from('>H', b, o)[0]
+    if o + 2 + ln > len(b): raise ValueError("item blob does not fit")
     return {"hash": struct.unpack_from('>I', b, o + 2)[0], "flags": struct.unpack_from('<H', b, o + 6)[0], "len": ln}, o + 2 + ln
 
 

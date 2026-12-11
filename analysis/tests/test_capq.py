@@ -23,6 +23,12 @@ def area_msg(inst, h, level, league="Test"):
                + struct.pack('>H', 0) + struct.pack('>H', 0) + b'\x00' + struct.pack('>H', 0) + b'\x02' + b'\x05\x7f' + b'\x01\x03')
 
 
+def capq_out(run):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out): assert run() == 0
+    return out.getvalue()
+
+
 def create_msg(eid, typ, x, y):
     return msg(0x02cb, struct.pack('>IIHI', eid, 1, 0, typ) + struct.pack('>H', 0) + b'\0\0' + struct.pack('<II', x, y))
 
@@ -90,6 +96,12 @@ class Decoders(unittest.TestCase):
         self.assertIn("error", decoders.decode(True, msg(0x02c2, struct.pack('>I', 9))))   # no flags byte
         self.assertIn("error", decoders.decode(True, msg(0x001d, struct.pack('>IHH', 1, 2, 1) + b'\xc0' + struct.pack('<I', 0x110000))))
         self.assertIsNone(decoders.decode(True, msg(0x7fff, b'')))
+        item = struct.pack('>I', 4) + b'\x02\x03' + b'\xff\xff' + bytes.fromhex('deadbeef') + b'\x00\x00'   # blob past the end
+        self.assertIn("error", decoders.decode(True, msg(0x00c5, b'\x01' + struct.pack('>IIII', 5, 6, 0, 1) + item)))
+        self.assertIn("error", decoders.decode(True, msg(0x00c6, b'\x01' + struct.pack('>I', 5) + bytes(5) + b'\x01' + item)))
+        cut = decoders.area_info(msg(0x001d, struct.pack('>IH', 1, 2) + ws("a") + bytes(8) + bytes([0, 0, 0, 9, 0, 0])
+                                     + struct.pack('>HH', 0, 0) + b'\x00' + struct.pack('>H', 5)))   # stats section cut
+        self.assertEqual(cut["level"], 9); self.assertNotIn("stats", cut)
 
 
 class Session(unittest.TestCase):
@@ -290,14 +302,20 @@ class Session(unittest.TestCase):
             # conn 21: a league code point past U+10FFFF: still a zone with its level
             far = area_msg(21, 0x5678, 77, "a").replace(b"\x00\x01a", b"\x00\x01\xc0\xff\xff\xff\xff", 1)
             for seq, (cn, t, d_, b, fr) in enumerate([(20, None, C, msg(0x0002, b'\0'), "flush"), (20, 20000, C, msg(0x0003, b''), "flush"),
-                                                     (20, 21000, S, area_msg(20, 0x1234, 5), None), (21, 22000, S, far, None)], 19):
+                                                     (20, 21000, S, area_msg(20, 0x1234, 5), None), (21, 22000, S, far, None),
+                                                     # conn 22: an opener with a non-whole-ms t is no zone edge, for ents too
+                                                     (22, 30000, C, msg(0x000f, b''), "send"), (22, 30100, S, area_msg(22, 0x1234, 0), None),
+                                                     (22, 30150, S, create_msg(0x12, 1, 0, 0), None), (22, 30200.5, C, msg(0x000f, b''), "send"),
+                                                     (22, 30300, S, msg(0x02cd, struct.pack('>I', 0x12)), None)], 19):
                 f.write(json.dumps({"seq": seq, "t": t, "dir": d_, "conn": cn, "len": len(b), "hex": b.hex(),
                                     **({"framed": fr} if fr else {})}) + "\n")
         with contextlib.redirect_stderr(io.StringIO()):
             out = self.run_cli("zones").splitlines()[1:]
         got = [(int(x.split()[2]), x.split(" area ")[1][:6]) for x in out]
-        self.assertEqual(got, [(2, "0x1234"), (3, "0x5678"), (5, "0x1234"), (5, "0x5678"), (5, "0x5678"), (8, "0x1234"), (9, "0x5678"), (21, "0x5678")])
+        self.assertEqual(got, [(2, "0x1234"), (3, "0x5678"), (5, "0x1234"), (5, "0x5678"), (5, "0x5678"), (8, "0x1234"), (9, "0x5678"), (21, "0x5678"), (22, "0x1234")])
         self.assertIn("lvl ? msgs 1", out[4]); self.assertIn("lvl 77", out[7])
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIn("30.300", self.run_cli("ents", "--zone", "9"))   # removed, not ended at the 30.2005 opener
         with contextlib.redirect_stderr(io.StringIO()):   # without --zone: conn 5 went quiet before conn 8's zone
             self.assertTrue(all("zone end" in x for x in self.run_cli("ents", "--conn", "5").splitlines()))
         with contextlib.redirect_stderr(io.StringIO()):
@@ -311,7 +329,7 @@ class Session(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             sm = capture_summary.summarize(os.path.join(logs, "capture-20000101-000000.jsonl"))
         self.assertEqual([(z["conn"], z.get("area_hash")) for z in sm["zones"]], [(c, f"0x{h[2:]}") for c, h in got])
-        self.assertEqual(sm["zones"][-1]["level"], 77)
+        self.assertEqual(sm["zones"][-2]["level"], 77)
 
     def test_odd_inputs(self):
         logs = self.args[1]
@@ -324,6 +342,12 @@ class Session(unittest.TestCase):
                 self.assertEqual(capq.main([name, "zones", *self.args]), 0)
             self.assertIn("capture-20000101-000000: 2 part(s), 7 records", out.getvalue())
             self.assertIn("is a part of", err.getvalue())
+        with open(os.path.join(logs, "cap.jsonl"), "w", encoding="utf-8") as f, \
+                open(os.path.join(logs, "cap-part2.jsonl"), "w", encoding="utf-8") as g:   # the manual route's name
+            for h, seq in ((f, 1), (g, 2)):
+                h.write(json.dumps({"seq": seq, "t": seq, "dir": "S2C", "conn": 3, "len": 2, "hex": "02c7"}) + "\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIn("cap: 2 part(s), 2 records", capq_out(lambda: capq.main([os.path.join(logs, "cap.jsonl"), "zones", *self.args])))
         b = msg(0x01c7, struct.pack('>I', 9) + bytes(6) + struct.pack('>II', 10, 20) + bytes(4) + b'\x7f\xc0\x00\x00')
         with open(os.path.join(logs, "capture-20000101-000000-part3.jsonl"), "w", encoding="utf-8") as f:
             f.write(json.dumps({"seq": 7, "t": 6000, "dir": "S2C", "conn": 3, "len": len(b), "hex": b.hex()}) + "\n")
