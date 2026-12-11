@@ -840,6 +840,7 @@ class Summary(unittest.TestCase):
                 + json.dumps({"marker": 2, "time": "2026-12-09T10:00:00.002", "label": 5}) + "\n"
                 + '{"marker": NaN, "time": "2026-12-09T10:00:00.001Z"}\n{"marker": "x"}\n{"marker": true}\n{"marker": [1]}\n'
                 + '{"marker": ' + "9" * 5000 + '}\n' + "[" * 100000 + "\n"   # too long for int(), too deep: skipped
+                + json.dumps({"marker": 0, "time": at(1)}) + "\n" + json.dumps({"marker": -3, "time": at(1)}) + "\n"
                 + json.dumps({"marker": 1, "time": at(1), "label": "again"}) + "\n"   # a number twice: the first stays
                 + json.dumps({"marker": 1, "label": "boss"}) + "\n", encoding="utf-8")
             Path(f"{base}.obs.txt").write_text(json.dumps({"obs": "start", "record_start": "2026-12-09T09:59:58"}) + "\n",
@@ -848,7 +849,7 @@ class Summary(unittest.TestCase):
             self.assertEqual([(x["conn"], x["area_hash"], x["first_seq"], x["last_seq"], x["messages"], x["video"])
                               for x in sm["zones"]], [(2, "0x88ce", 2, 3, 2, None), (2, "0x02e1", 5, 5, 1, None)])
             self.assertEqual([(m["marker"], m["label"], m["t"], m["seq"]) for m in sm["markers"]],
-                             [(1, "boss", 4, 4), (2, "5", None, None)])
+                             [(1, "boss", 4, 4), (2, "", None, None)])
             self.assertEqual(sm["zones"][1]["markers"], [])   # marker 1 (t 4) is before zone 2 starts (t 5)
             json.loads(Path(f"{base}.summary.json").read_text(encoding="utf-8"),
                        parse_constant=lambda c: self.fail(f"{c} in summary.json"))

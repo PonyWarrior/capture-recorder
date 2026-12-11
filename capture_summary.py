@@ -8,7 +8,8 @@ exe file's bytes at the same address (proof the right code was hooked), capture_
 message counts per direction and per (connection kind, id), the zone changes (S2C 0x0027) with their wall-clock
 time, the zone index (one entry per zone visit: area hash, level, part and seq range, times, video time, markers),
 the markers (record.ps1's M key, <base>.markers.txt) with their part, seq and video time, the OBS times
-(obs_sync.py), the scrub result and check_capture.py's result per part. Made from the scrubbed files only, then scrubbed of this PC's home folder and user name; once written, check_capture.py checks it with
+(obs_sync.py), the scrub result and check_capture.py's result per part. Made from the scrubbed files only, then
+scrubbed of this PC's home folder and user name; once written, check_capture.py checks it with
 part 1 (a LEAK there makes the session's check LEAK, `summary_check` lists it).
 Prints the session text and exits with check_capture.py's worst code (1 LEAK, 4 NOLIST, 3 UNVERIFIED, 2 WAIT, 0 OK).
 """
@@ -97,10 +98,10 @@ def markers(base, t0):
             m = json.loads(line)
         except (ValueError, RecursionError):   # damaged line, a number too long for int(), nesting too deep
             continue
-        if not isinstance(m, dict) or type(m.get("marker")) is not int:   # not bool, NaN or a list
+        if not isinstance(m, dict) or type(m.get("marker")) is not int or m["marker"] < 1:   # not bool, NaN, a list, 0
             continue
         label = m.get("label")
-        label = label if isinstance(label, str) else "" if label is None else str(label)
+        label = label if isinstance(label, str) else ""   # record.ps1 writes strings: anything else is damage
         if "time" not in m:   # a label line, applied after the loop
             labels[m["marker"]] = label
             continue
@@ -194,7 +195,7 @@ def summarize(first, exe=None, scrub=None):
             by_id[r["dir"]][f"{kind} {mid}"] += 1
             if r["dir"] == "S2C" and mid == "0x0027" and kind == "instance":
                 zones.append({"part": i + 1, "seq": r["seq"], "t": r["t"], "time": at(t0, r["t"])})
-            if type(r.get("t")) is not int:   # a damaged record: counted above, no zone or marker bookkeeping
+            if not all(type(r.get(f)) is int for f in ("t", "seq", "conn")):   # damaged: counted above, no zone or marker
                 continue
             # each instance S2C 0x001d starts a zone, also a second one on the same connection
             if kind == "instance" and r["dir"] == "S2C" and mid == "0x001d":
