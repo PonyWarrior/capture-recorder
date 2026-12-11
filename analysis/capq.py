@@ -102,7 +102,10 @@ def names():
     if table is not None: return table
     rx = re.compile(r"Metadata/[A-Za-z0-9_/.\-]+"); paths, table = set(), {}
     with db() as c:
-        if c: _db_paths(c, rx, paths)
+        if c:
+            try: _db_paths(c, rx, paths)
+            except sqlite3.Error as e:   # connect is lazy: a non-database file only fails here
+                print(f"capq: no names from --client-db ({e})", file=sys.stderr); c = None
         _zip_paths(rx, paths)
         paths |= {p.rsplit('.', 1)[0] for p in paths if p.endswith(('.ot', '.ao', '.otc', '.aoc'))}
         for p in paths: table.setdefault(H(p), p)

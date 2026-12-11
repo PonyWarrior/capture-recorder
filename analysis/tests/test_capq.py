@@ -136,6 +136,13 @@ class Session(unittest.TestCase):
         self.assertIn("not found, names off", err.getvalue())
         self.assertIn("area 0x1234 ? (?)", self.run_cli("zones"))
         self.assertIn(f"?{capq.H(MONSTER + '@5'):08x}", self.run_cli("ents"))
+        notdb = self.dbp + ".txt"   # exists but is not a database: sqlite3 only fails on the first query
+        with open(notdb, "w", encoding="utf-8") as f: f.write("not a database\n" * 20)
+        self.args = self.args[:4] + ["--client-db", notdb]
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIn(f"?{capq.H(MONSTER + '@5'):08x}", self.run_cli("ents"))
+            self.run_cli("win", "0", "10")
+        self.assertIn("no names from --client-db", err.getvalue())
 
     def test_bad_input(self):
         logs = self.args[1]
