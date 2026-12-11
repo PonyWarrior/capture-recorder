@@ -80,6 +80,7 @@ class Session(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); d = self.tmp.name
         capq.LOCAL = os.path.join(d, "none.json")   # a developer's own capq.local.json must not reach the tests
+        capq.CFG.update(client_db=None, game_files=None)   # CFG is module state: start clean like a new process
         logs, self.cache = os.path.join(d, "logs"), os.path.join(d, "cache"); os.makedirs(logs)
         self.dbp = os.path.join(d, "client.db")
         c = sqlite3.connect(self.dbp)
@@ -110,6 +111,7 @@ class Session(unittest.TestCase):
 
     def run_cli(self, *argv):
         out = io.StringIO()
+        capq.CFG.update(client_db=None, game_files=None)
         with contextlib.redirect_stdout(out):
             self.assertEqual(capq.main(["20000101-000000", *argv, *self.args]), 0)
         return out.getvalue()
