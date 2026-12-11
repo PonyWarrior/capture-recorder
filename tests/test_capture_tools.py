@@ -1241,9 +1241,38 @@ class Proton(unittest.TestCase):
             libs = pc.steam_libraries([root])
             self.assertEqual(pc.default_game(libs), exe.resolve())
             self.assertEqual(pc.default_prefix(libs), pfx.resolve())
-            opts = pc.launch_options({"CAPTURE_IMAGE": str(exe), "CAPTURE_EXE": exe.name}, "/tmp/a b.so")
+            opts = pc.launch_options({"CAPTURE_IMAGE": str(exe), "CAPTURE_EXE": exe.name,
+                                      "CAPTURE_NO_REDACT": "1"}, "/tmp/a b.so")
             self.assertIn("LD_PRELOAD='/tmp/a b.so'\"${LD_PRELOAD:+:$LD_PRELOAD}\"", opts)
+            self.assertNotIn("CAPTURE_NO_REDACT", opts)
             self.assertTrue(opts.endswith(" %command%"))
+
+    def test_extract_devkit_dot_slash(self):
+        import tarfile
+        pc = self._mod()
+
+        def make_tar(entries):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:xz") as tf:
+                for name, data in entries:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as d:
+            # Real 17.26.2 devkit stores members with a leading './'
+            t1 = Path(d) / "dot"
+            pc.extract_devkit(make_tar([("./frida-gumjs.h", b"hdr"), ("./libfrida-gumjs.a", b"lib")]), t1)
+            self.assertEqual((t1 / "frida-gumjs.h").read_bytes(), b"hdr")
+            self.assertEqual((t1 / "libfrida-gumjs.a").read_bytes(), b"lib")
+            # Plain names also work; path-traversal or missing files fail closed
+            t2 = Path(d) / "plain"
+            pc.extract_devkit(make_tar([("frida-gumjs.h", b"h2"), ("libfrida-gumjs.a", b"l2")]), t2)
+            self.assertEqual((t2 / "frida-gumjs.h").read_bytes(), b"h2")
+            with self.assertRaises(SystemExit):
+                pc.extract_devkit(make_tar([("../frida-gumjs.h", b"bad"), ("./libfrida-gumjs.a", b"lib")]),
+                                  Path(d) / "bad")
 
     @unittest.skipUnless(sys.platform == "linux", "Linux AF_UNIX/SO_PEERCRED only")
     def test_receiver_protocol_and_lock_isolation(self):
@@ -1275,18 +1304,22 @@ class Proton(unittest.TestCase):
                 body = json.dumps(obj).encode()
                 cli.sendall(struct.pack("<II", len(body), len(binary)) + body + binary)
 
+            def read_control(sock):
+                (n,) = struct.unpack("<I", pc.recv_exact(sock, 4))
+                return json.loads(pc.recv_exact(sock, n))
+
+            # Receiver must send initial config before agent sends recorder/records.
+            self.assertEqual(read_control(cli), {"type": "config", "redact": True})
             send_frame({"type": "send", "payload": {"type": "recorder", "t0": "2026-12-10T10:00:00.000Z",
                                                     "module": "PathOfExileSteam.exe", "build_link_time": "0x6b0cc6a3",
-                                                    "hooks": {}}})
+                                                    "redact": True, "hooks": {}}})
             send_frame({"type": "send", "payload": {"type": "records", "records": [
                 {"seq": 0, "t": 1, "dir": "C2S", "conn": 1, "len": 4, "kept": 2, "framed": "flush"},
             ]}}, b"\x00\x02")
             self.assertTrue(rec1.ready.wait(3))
 
             def respond_finish():
-                hdr = pc.recv_exact(cli, 4)
-                (n,) = struct.unpack("<I", hdr)
-                ctrl = json.loads(pc.recv_exact(cli, n))
+                ctrl = read_control(cli)
                 if ctrl.get("type") == "finish":
                     send_frame({"type": "send", "payload": {"type": "finished", "seq": 1}})
 
@@ -1301,6 +1334,24 @@ class Proton(unittest.TestCase):
             self.assertTrue(any("attached" in x for x in log_lines))
             self.assertTrue(any(x.get("payload", {}).get("type") == "recorder" for x in log_lines))
             self.assertTrue(any("detached" in x for x in log_lines))
+
+            # Mismatched agent redaction must abort before writing any records.
+            cap_bad = Path(d) / "proton-bad.jsonl"
+            w_bad = pc.Writer(cap_bad, scrub_capture.Scrubber())
+            rec_bad = pc.Receiver(sock_path, w_bad, redact=True)
+            rec_bad.start()
+            self.assertTrue(rec_bad.listening.wait(3))
+            cli2 = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
+            cli2.connect(str(sock_path))
+            self.assertEqual(read_control(cli2), {"type": "config", "redact": True})
+            body = json.dumps({"type": "send", "payload": {"type": "recorder", "redact": False, "hooks": {}}}).encode()
+            cli2.sendall(struct.pack("<II", len(body), 0) + body)
+            self.assertTrue(rec_bad.closed.wait(3))
+            cli2.close()
+            self.assertIsNotNone(rec_bad.error)
+            self.assertIn("redaction mismatch", str(rec_bad.error))
+            self.assertEqual(w_bad.close(), 0)
+            self.assertFalse(cap_bad.exists())
 
 
 class Recorder(unittest.TestCase):

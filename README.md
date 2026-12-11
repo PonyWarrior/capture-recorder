@@ -229,9 +229,13 @@ run downloads the pinned Frida GumJS devkit (`17.26.2`, SHA-256 checked) into `l
 ```
 
 Options (`./capture-poe-proton.sh --help`): `--exe`, `--prefix`, `--proton`, `--records <path.jsonl>`, `--start-steam`,
-`--no-check`, and `--no-redact` (local verification only). Press **Ctrl-C** before closing the game to flush the final
-queue cleanly and leave the game running. Output is the same scrubbed JSONL format (plus sibling `.log`) as
-`frida/run.py`, followed by `check_capture.py`, and the same warning and scrubbing limits above apply.
+`--no-check`, and `--no-redact` (local verification only; sent over the control socket by the receiver, never put in
+Steam launch options). If `Proton - Experimental` is not found in your Steam libraries, the `GE-Proton` fallback lets
+`umu-run` download Proton (pass `--proton <path>` to pick a local Proton folder instead). When using `--steam-options`,
+clear Path of Exile's Steam Launch Options again once you are done recording so later launches do not keep preloading
+the library. Press **Ctrl-C** before closing the game to flush the final queue, detach the hooks, and leave the game
+running. Output is the same scrubbed JSONL format (plus sibling `.log`) as `frida/run.py`, followed by
+`check_capture.py`, and the same warning and scrubbing limits above apply.
 
 ## Video (OBS)
 
