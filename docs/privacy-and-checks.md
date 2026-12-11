@@ -57,18 +57,21 @@ OK    identifiable info scrubbed (8 records, 4 chat)
 | `WAIT` | something isn't recorded yet (no login, no game connection, no zone change, no traffic both ways) | while recording: play on (log in, walk, change area) and check again. After the stop: the capture is incomplete |
 | `LEAK` | the capture holds what it must not: a secret that wasn't redacted, or identifiable information the scrubber would still change (names, chat, a character list not scrubbed, a learned name or your home folder in a text file) | delete the capture (the launcher offers to). For names only, `scrub_capture.py` on all parts and check again |
 | `UNVERIFIED` | the capture's header names a client build newer than every build in `verified-versions.json` and not listed: its scrubbing was never checked on that build. A header whose build can't be compared (no link time) or read (damaged, missing fields) is UNVERIFIED too | don't use or share it; see [Validating a new game version](new-game-version.md) |
+| `NOLIST` | the recorder's own `verified-versions.json` can't be read (missing, damaged, an entry without `game_version`, `sha256` or `verified`), so the capture's client build couldn't be checked. Replaces the first line; the leak checks still run | get a fresh copy of the recorder (`git pull` or download it again), then check the capture again; until then don't use or share it |
 
 The first line is always the client build from the capture's header: `client build verified: <version>` (listed),
 `client build not newer than verified <version>` (a past build), or `no client build in the capture header` (a capture
-made before the version check, so from a past build). All three are OK.
+made before the version check, so from a past build). All three are OK. Otherwise it is UNVERIFIED, or NOLIST when the
+capture has a header but the recorder's `verified-versions.json` can't be read.
 
 Exit code (the worst status wins, in this order):
 
 | exit | meaning |
 |---|---|
 | 1 | at least one LEAK |
-| 3 | UNVERIFIED, and no LEAK |
-| 2 | some WAIT, and no LEAK or UNVERIFIED |
+| 4 | NOLIST, and no LEAK |
+| 3 | UNVERIFIED, and no LEAK or NOLIST |
+| 2 | some WAIT, and no LEAK, NOLIST or UNVERIFIED |
 | 0 | everything OK |
 
 `capture_summary.py` (run by the launcher at S) checks every part this way, plus the summary file itself, and exits

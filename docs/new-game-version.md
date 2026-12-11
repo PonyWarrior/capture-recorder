@@ -17,7 +17,7 @@ verified builds:
 Update the recorder or verify this version (see README.md, "Verified client versions").
 ```
 
-followed by `This client build is newer than every verified build: the recorder only records verified builds`.
+followed by `This client build is not verified: the recorder only records verified builds (see above).`.
 `frida\run.py` exits with the same text, and `check_capture.py` says UNVERIFIED (exit 3) for a capture whose header
 names such a build. "Newer" compares the exe's PE link time (its build time, in its header).
 
