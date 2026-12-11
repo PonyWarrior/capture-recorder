@@ -34,8 +34,9 @@ This is not affiliated with or endorsed by Grinding Gear Games.
    this game build is a verified one (`client_version.py`, see "Verified client versions") and that the hooks fit it
    (`capture_sigs.py`), and asks for a full or a sample capture.
 3. Start the game when told; the recorder attaches as it starts, so the login is recorded too.
-4. Play. In the launcher window: **N** = next item (ends the current part, asks an optional label, goes on recording),
-   **C** = check the current part, **S** = stop cleanly. **Stop with S before closing the game.**
+4. Play. In the launcher window: **M** = marker (a numbered mark at that moment, e.g. right before you open a box;
+   asks an optional label; an OBS chapter marker <n>), **N** = next item (ends the current part, asks an optional label,
+   goes on recording), **C** = check the current part, **S** = stop cleanly. **Stop with S before closing the game.**
 5. At S it scrubs all parts again, decodes them and checks every part (OK / WAIT / LEAK / UNVERIFIED), then writes a session
    summary. Files go to `logs\capture-<time>*` next to the scripts. A LEAK offers to delete the capture.
 
@@ -77,7 +78,7 @@ python capture_summary.py logs\cap.jsonl --exe "<path>\PathOfExileSteam.exe"
 | `scrub_capture.py` | blanks identifiable information in place, same lengths |
 | `check_capture.py` | is a capture complete and clean? |
 | `capture_decode.py` | timeline and per-id summary; `--src <C# tree>` (or `CAPTURE_DECODE_SRC`, or a git-ignored `capture_decode.src` file holding the path) names ids from `const ushort …Id = 0x..` declarations |
-| `capture_summary.py` | session summary (`.summary.json`, `.session.txt`) from the scrubbed files only |
+| `capture_summary.py` | session summary (`.summary.json`, `.session.txt`) from the scrubbed files only, with a zone index and the markers |
 | `capture_compare.py` | compares a capture byte for byte with the packet trace logs of a server you run yourself |
 | `obs_sync.py` | optional OBS sync (obs-websocket v5, standard library only) |
 | `tests\` | self-tests, no client needed: `python tests\test_capture_tools.py` |
@@ -212,10 +213,19 @@ Run `python capture_sigs.py <exe>` (the launcher does). If a signature matches 0
 ## Video (OBS)
 
 If OBS runs with its WebSocket server on (Tools > WebSocket Server Settings, port 4455), the launcher starts OBS's
-recording with the capture, adds a chapter `part <k>` at each N (OBS 30.2+, Hybrid MP4) and stops it at S. Password:
+recording with the capture, adds a chapter `part <k>` at each N and `marker <n>` at each M (OBS 30.2+, Hybrid MP4) and stops it at S. Password:
 `OBS_WEBSOCKET_PASSWORD` (also `OBS_WEBSOCKET_PORT`, `OBS_WEBSOCKET_HOST`), else an `obs.json` next to the scripts:
 `{"host": "127.0.0.1", "port": 4455, "password": "..."}` (git-ignored; never commit it). `capture-<t>.obs.txt` logs
-when the video started, so a record's video time is `t0 + t − record_start`.
+when the video started (the session summary gives each zone's and marker's video time), so a record's video time is `t0 + t − record_start`.
+
+## Zone index and markers
+
+At S the session summary lists every zone visit (each instance connection that got the area message S2C 0x001d),
+in time order: area hash (the WorldAreas `HASH16`; the summary has no area names, map them with your own copy of
+the game data), area level (0 = the area's own level), connection, the part and `seq` range, `t` range, message
+count, wall-clock and video time, and the markers made in it. Each marker (`capture-<t>.markers.txt`: number, UTC
+time, label) gets the last record at or before it (part, `seq`, `t`) and its video time. Labels are scrubbed and
+checked like the other text files: don't type names into them.
 
 ## Other limits
 
