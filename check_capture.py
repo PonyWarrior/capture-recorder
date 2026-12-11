@@ -3,16 +3,17 @@ recording, and is what record.ps1 runs.)
 
     python check_capture.py logs/capture-X.jsonl
 
-Prints one line per check: OK, WAIT (not seen yet: play on) or LEAK (recorded what a capture must not
+Prints one line per check: OK, WAIT (not seen yet: play on), LEAK (recorded what a capture must not
 hold, a secret or identifiable information: delete the files, or run scrub_capture.py for the identifiable
-information).
-Exit code: 0 all OK, 2 something still missing, 1 a LEAK.
+information) or UNVERIFIED (the header's client build is not in verified-versions.json, or there is no header).
+Exit code: 0 all OK, 2 something still missing, 1 a LEAK, 3 UNVERIFIED (and no LEAK).
 """
 import copy
 import json
 import sys
 from pathlib import Path
 
+import client_version
 import scrub_capture
 
 OPENERS = {0x0002: "login", 0x000F: "instance"}   # as capture_decode.py
@@ -151,12 +152,28 @@ def check_path(path):
     stem = str(path.with_suffix(""))
     texts = {Path(stem + e).name: Path(stem + e).read_text(encoding="utf-8", errors="replace")
              for e in scrub_capture.SIBLINGS if Path(stem + e).exists()}
-    return check(recs, texts, context, s.names, n[0])
+    return [client(scrub_capture.header(path))] + check(recs, texts, context, s.names, n[0])
+
+
+def client(build):
+    """(status, text) for the client build in a capture's header: recorded on a verified build, else UNVERIFIED (its
+    scrubbing was never checked on that build, so the checks below can't vouch for it)."""
+    if build is None:
+        return "UNVERIFIED", ("no client build in the capture header (recorded before the version check); "
+                              + client_version.HINT)
+    try:
+        e = client_version.verify(build)
+    except client_version.NotVerified:
+        return "UNVERIFIED", f"client build not verified: {client_version.describe(build)}; {client_version.HINT}"
+    return "OK", f"client build verified: {e['game_version']} ({client_version.describe(build)})"
+
+
+STATUSES = ["OK", "LEAK", "WAIT", "UNVERIFIED"]   # by status() code
 
 
 def status(res):
     statuses = {s for s, _ in res}
-    return 1 if "LEAK" in statuses else 2 if "WAIT" in statuses else 0
+    return 1 if "LEAK" in statuses else 3 if "UNVERIFIED" in statuses else 2 if "WAIT" in statuses else 0
 
 
 def main():

@@ -9,7 +9,7 @@ message counts per direction and per (connection kind, id), the zone changes (S2
 time, the OBS times (obs_sync.py), the scrub result and check_capture.py's result per part. Made from the scrubbed
 files only, then scrubbed of this PC's home folder and user name; once written, check_capture.py checks it with
 part 1 (a LEAK there makes the session's check LEAK, `summary_check` lists it).
-Prints the session text and exits with check_capture.py's worst code (1 LEAK, 2 WAIT, 0 OK).
+Prints the session text and exits with check_capture.py's worst code (1 LEAK, 3 UNVERIFIED, 2 WAIT, 0 OK).
 """
 import argparse
 import collections
@@ -115,7 +115,7 @@ def summarize(first, exe=None, scrub=None):
         res = check_capture.check_path(p)
         part = {"part": i + 1, "file": p.name, "label": labels.get(p.name, ""), "messages": sum(by_dir.values()),
                 "by_direction": dict(by_dir), "by_id": {d: dict(sorted(c.items())) for d, c in by_id.items()},
-                "check": ["OK", "LEAK", "WAIT"][check_capture.status(res)], "check_lines": [f"{a} {b}" for a, b in res]}
+                "check": check_capture.STATUSES[check_capture.status(res)], "check_lines": [f"{a} {b}" for a, b in res]}
         drop = dropped.get(p.name, last_drop if i == len(parts) - 1 else None)
         if drop is not None:
             part["sampled_out"] = drop
@@ -133,10 +133,10 @@ def summarize(first, exe=None, scrub=None):
         "parts": out_parts,
         "zone_changes": zones,
         "scrub": None if scrub is None else ("ok" if scrub == 0 else f"failed (exit {scrub})"),
-        # the worst part: LEAK, else WAIT (also: no part at all), else OK
+        # the worst part: LEAK, else UNVERIFIED, else WAIT (also: no part at all), else OK
         "check": check_capture.status([(p["check"], "") for p in out_parts] or [("WAIT", "")]),
     }
-    summary["check"] = ["OK", "LEAK", "WAIT"][summary["check"]]
+    summary["check"] = check_capture.STATUSES[summary["check"]]
     return summary
 
 

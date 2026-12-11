@@ -76,6 +76,8 @@ def capture(path):
                 raise
             print("last line incomplete (still recording?), skipped", file=sys.stderr)   # as capture_decode.py
             break
+        if "client" in r:   # the header (client build)
+            continue
         c = conns.setdefault(r["conn"], {"kind": None, "S2C": [], "C2S": [], "redacted": 0})
         data = bytes.fromhex(r["hex"])
         if "kept" in r:

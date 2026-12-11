@@ -71,7 +71,7 @@ def main():
     except json.JSONDecodeError:   # read while recording: the last line may be half written
         last = []
         print("last line incomplete (still recording?), skipped", file=sys.stderr)
-    recs = [json.loads(line) for line in lines[:-1]] + last
+    recs = [r for r in [json.loads(line) for line in lines[:-1]] + last if "client" not in r]   # not the header
     recs.sort(key=lambda r: r["seq"])
 
     kind = {}

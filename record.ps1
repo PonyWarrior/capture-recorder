@@ -55,6 +55,12 @@ $exe = $exeDefault
 while (-not $exe -or -not (Test-Path $exe)) {
     $exe = (Read-Host "$procName not found at`n  $exe`nPaste its full path").Trim('" ')
 }
+# only builds listed in verified-versions.json (README.md, 'Verified client versions'); run.py checks again
+$ver = @(Py (Join-Path $here 'client_version.py') $exe)
+if ($LASTEXITCODE -ne 0) {
+    $ver | ForEach-Object { Say "      $_" Yellow }
+    Quit 'This client build is not verified: the recorder only records verified builds (see above).'
+}
 $sigs = @(Py (Join-Path $here 'capture_sigs.py') $exe)
 $sigOk = $LASTEXITCODE -eq 0 -and @($sigs | Where-Object { $_ -match '1 match\(es\)' }).Count -eq 3 -and -not ($sigs -match 'UNKNOWN')
 if (-not $sigOk) {
@@ -121,14 +127,15 @@ function Check($file = $cur) {
     $out = @(Py (Join-Path $here 'check_capture.py') $file)
     $code = $LASTEXITCODE
     Say ''
-    foreach ($l in $out) { Say "  $l" $(if ($l -match '^OK') { 'Green' } elseif ($l -match '^LEAK') { 'Red' } else { 'Yellow' }) }
+    foreach ($l in $out) { Say "  $l" $(if ($l -match '^OK') { 'Green' } elseif ($l -match '^(LEAK|UNVERIFIED)') { 'Red' } else { 'Yellow' }) }
     if ($code -eq 1) { Big 'A SECRET OR A NAME WAS RECORDED: press S, close the game, the files will be deleted' Red }
+    elseif ($code -eq 3) { Say '  This capture is not from a verified client build (UNVERIFIED above).' Red }
     elseif ($code -eq 0) { Say '  All checks passed.' Green }
     return $code
 }
 
 function Banner {
-    $done = @(1..($part - 1) | ForEach-Object { "$(PartText $_): $(@{0='OK';1='LEAK';2='OK (some WAIT)'}[[int]$results[$_]])" })
+    $done = @(1..($part - 1) | ForEach-Object { "$(PartText $_): $(@{0='OK';1='LEAK';2='OK (some WAIT)';3='UNVERIFIED'}[[int]$results[$_]])" })
     Big "RECORDING part $part. N = next item, C = check this part, S = stop." Green
     if ($done) { Say "Saved so far: $($done -join '; ')" Cyan }
 }
@@ -251,10 +258,10 @@ if ($sum -match '^Traceback') {   # the summary failed: say so, check the parts 
         if (-not (Test-Path $f)) { continue }
         if ($parts.Count -gt 1) { Say ''; Say "Check of $(PartText $k):" Cyan }
         $c = Check $f
-        if ($c -eq 1 -or ($c -eq 2 -and $code -eq 0)) { $code = $c }
+        if ($c -eq 1 -or ($c -eq 3 -and $code -ne 1) -or ($c -eq 2 -and $code -eq 0)) { $code = $c }
     }
 } else {
-    foreach ($l in $sum) { Say "  $l" $(if ($l -match 'LEAK|DIFFERS|NOT OK') { 'Red' } elseif ($l -match 'WAIT') { 'Yellow' } else { 'Gray' }) }
+    foreach ($l in $sum) { Say "  $l" $(if ($l -match 'LEAK|UNVERIFIED|DIFFERS|NOT OK') { 'Red' } elseif ($l -match 'WAIT') { 'Yellow' } else { 'Gray' }) }
     if ($code -eq 1) { Big 'A SECRET OR A NAME WAS RECORDED (see LEAK above)' Red }
     elseif ($code -eq 0) { Say '  All checks passed.' Green }
 }
@@ -265,6 +272,7 @@ if ($code -eq 1) {
         Say 'Deleted. Note which check said LEAK (see README.md, Limits).' Yellow
     }
 } else {
+    if ($code -eq 3) { Say 'This capture is not from a verified client build (UNVERIFIED above): do not use or share it.' Red }
     if ($code -eq 2) { Say 'Some checks never passed (see WAIT lines): the capture may be incomplete.' Yellow }
     Say ''
     Say "Done: capture $name in $logs" Green
