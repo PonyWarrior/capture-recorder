@@ -36,7 +36,7 @@ NAME_RUN = re.compile(rb"[A-Za-z0-9_#]{3,}")        # where a learned name can b
 U16_NAME = re.compile(rb"(?:[A-Za-z0-9_]\x00){3,32}")
 HEX_RUN = re.compile(rb"[0-9a-fA-F]{32,}")
 SIBLINGS = (".log", ".out.txt", ".err.txt", ".timeline.txt", ".summary.txt", ".parts.txt",
-            ".summary.json", ".session.txt", ".obs.txt")
+            ".summary.json", ".session.txt", ".obs.txt", ".markers.txt")
 LOCAL = (".summary.json", ".session.txt", ".obs.txt")   # written by our tools: no home folder or user name allowed
 
 

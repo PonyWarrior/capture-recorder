@@ -747,6 +747,54 @@ class Summary(unittest.TestCase):
             self.assertEqual(json.loads(files[0].read_text(encoding="utf-8"))["check"], "LEAK")
 
 
+    def test_zones_and_markers(self):
+        import capture_summary
+
+        def area(inst, h, level, league="Standard"):   # S2C 0x001d: instance, hash, league, seed, 4 u8, 3 flags, level
+            return (b"\x00\x1d" + inst.to_bytes(4, "big") + h.to_bytes(2, "big") + w(league) + b"\x00\x00\x00\x01"
+                    + b"\x01\x05\x00\x13" + b"\x48\x05\x00" + bytes([level]) + b"\x00\x3c\x00\x00")
+
+        def at(ms):
+            return f"2026-12-09T10:00:{ms // 1000:02d}.{ms % 1000:03d}Z"
+
+        p1 = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 1, "S2C", b"\x00\x04", kept=True),
+              rec(2, 2, "C2S", b"\x00\x0f", kept=True), rec(3, 2, "S2C", area(7, 0x88ce, 0)),
+              rec(4, 2, "S2C", b"\x12\x34"), rec(5, 2, "S2C", b"\x00\x27", kept=True)]
+        p2 = [rec(6, 3, "C2S", b"\x00\x0f", kept=True), rec(7, 3, "S2C", area(9, 0x02e1, 83, "Café")),
+              rec(8, 3, "S2C", b"\x12\x34"), rec(9, 3, "S2C", b"\x12\x34")]
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "capture-z"
+            write_jsonl(Path(f"{base}.jsonl"), p1)
+            write_jsonl(Path(f"{base}-part2.jsonl"), p2)
+            log = [{"attached": 1, "time": at(0)}, {"type": "send", "payload": {"type": "recorder", "t0": at(0)}},
+                   {"rotated": 2, "records": "capture-z-part2.jsonl", "finished": "capture-z.jsonl", "count": 6},
+                   {"detached": 1, "time": at(20)}]
+            Path(f"{base}.log").write_text("".join(json.dumps(x) + "\n" for x in log), encoding="utf-8")
+            # as record.ps1 writes them (PowerShell 5: a BOM); marker 2 falls between seq 8 (t 8 ms) and seq 9
+            Path(f"{base}.markers.txt").write_text(
+                json.dumps({"marker": 1, "time": at(4), "label": "box"}) + "\n"
+                + json.dumps({"label": "", "time": at(8), "marker": 2}) + "\nnot json\n", encoding="utf-8-sig")
+            # OBS started recording 2 s before t0: video time = 2 s + t
+            Path(f"{base}.obs.txt").write_text(json.dumps({"obs": "start", "record_start": "2026-12-09T09:59:58.000Z"})
+                                               + "\n", encoding="utf-8")
+            sm, text = capture_summary.write(Path(f"{base}.jsonl"))
+            z = sm["zones"]
+            self.assertEqual([(x["zone"], x["conn"], x["area_hash"], x["instance"], x["level"]) for x in z],
+                             [(1, 2, "0x88ce", "0x00000007", 0), (2, 3, "0x02e1", "0x00000009", 83)])
+            self.assertEqual([(x["part"], x["first_seq"], x["last_part"], x["last_seq"], x["messages"]) for x in z],
+                             [(1, 3, 1, 5, 3), (2, 7, 2, 9, 3)])
+            self.assertEqual([x["markers"] for x in z], [[1], [2]])
+            self.assertEqual(z[1]["video"], "0:00:02.007")
+            m = sm["markers"]
+            self.assertEqual([(x["marker"], x["label"], x["t"], x["part"], x["seq"]) for x in m],
+                             [(1, "box", 4, 1, 4), (2, "", 8, 2, 8)])
+            self.assertEqual(m[0]["video"], "0:00:02.004")
+            self.assertIn("zone   2 area 0x02e1 level 83 conn 3", text)
+            self.assertIn("marker 1 'box'", text)
+            # a name learned from the records is scrubbed from the labels too, and the check reads them
+            self.assertIn(".markers.txt", scrub_capture.SIBLINGS)
+
+
 class Scripts(unittest.TestCase):
     def test_compile(self):
         import py_compile

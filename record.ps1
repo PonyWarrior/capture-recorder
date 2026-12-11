@@ -1,5 +1,5 @@
 # Capture recorder launcher (start with "Record capture.cmd"). Checks everything first, records the official client's
-# traffic into logs\capture-<time>.*, checks the capture while you play, and stops cleanly. N = next item (a new
+# traffic into logs\capture-<time>.*, checks the capture while you play, and stops cleanly. M = marker, N = next item (a new
 # part), C = check, S = stop. See README.md. -Exe (or -Game) <the game's exe or its install folder>: the install to
 # record; without it, the game running now, else the only install found (several: you are asked to pick).
 param([Alias('Game')][string]$Exe)
@@ -133,9 +133,21 @@ function Check($file = $cur) {
     return $code
 }
 
+# M: a numbered marker at this moment (time taken at the key press), an OBS chapter, then an optional label.
+# capture_summary.py places each in its part, record and zone.
+$markerN = 0
+function Marker {
+    $script:markerN++
+    $time = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
+    if ($obs) { Py (Join-Path $here 'obs_sync.py') $p marker "marker $script:markerN" | ForEach-Object { Say "  $_" } }
+    $label = (Read-Host "Marker $script:markerN at $time. Short label (Enter = none)").Trim()
+    Add-Content "$p.markers.txt" -Encoding utf8 (@{ marker = $script:markerN; time = $time; label = $label } | ConvertTo-Json -Compress)
+    Say "Marker $script:markerN saved. Recording part $part ... (M = marker, N = next item, C = check, S = stop)" Green
+}
+
 function Banner {
     $done = @(1..($part - 1) | ForEach-Object { "$(PartText $_): $(@{0='OK';1='LEAK';2='OK (some WAIT)';3='UNVERIFIED';4='NOLIST'}[[int]$results[$_]])" })
-    Big "RECORDING part $part. N = next item, C = check this part, S = stop." Green
+    Big "RECORDING part $part. M = marker, N = next item, C = check this part, S = stop." Green
     if ($done) { Say "Saved so far: $($done -join '; ')" Cyan }
 }
 
@@ -184,7 +196,8 @@ try {
                 if ($l -match '"type": "error"') { Big "RECORDER ERROR: $l" Red; Say 'Press S, close the game, and keep this window''s text.' Red }
                 elseif ($l -match '^\{"attached"' -and $state -ne 'recording') {
                     $state = 'recording'
-                    Big 'RECORDING part 1. Log in and play. N = next item, C = check this part, S = stop.' Green
+                    Big 'RECORDING part 1. Log in and play. M = marker, N = next item, C = check this part, S = stop.' Green
+                    Say 'M marks a moment (e.g. right before you open a strongbox): numbered, with an optional label and an OBS chapter.'
                     Say 'Check (C) once you are in town and have walked a few steps, and again after your first zone change.'
                     Say 'Several items in one session: after each item press N (the item is saved and checked, recording goes on).'
                 }
@@ -196,7 +209,10 @@ try {
             $k = [Console]::ReadKey($true)
             $ctrlC = $k.Key -eq 'C' -and $k.Modifiers -band [ConsoleModifiers]::Control
             if ($k.Key -eq 'S' -or $ctrlC) { $userStop = $true; break }
-            if ($k.Key -eq 'C') { Check | Out-Null; Say ''; Say "Recording part $part ... (N = next item, C = check, S = stop)" }
+            if ($k.Key -eq 'C') { Check | Out-Null; Say ''; Say "Recording part $part ... (M = marker, N = next item, C = check, S = stop)" }
+            if ($k.Key -eq 'M') {
+                if ($state -ne 'recording') { Say 'Not recording yet: start the game first.' Yellow } else { Marker }
+            }
             if ($k.Key -eq 'N') {
                 if ($state -ne 'recording') { Say 'Not recording yet: start the game first.' Yellow } else { NextPart }
             }
