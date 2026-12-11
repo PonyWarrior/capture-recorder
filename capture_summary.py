@@ -64,14 +64,10 @@ def ms_since(t0, iso):
 def area(b):
     """S2C 0x001d (the instance's area): instance id, area hash (WorldAreas.HASH16) and level (0 = the area's own
     level). Layout: id, u32 instance, u16 hash, compact wide string (u16 length), u32 seed, 4 u8, 3 flag bytes, u8 level."""
-    if len(b) < 10:
+    s = scrub_capture.wstr(b, 8) if len(b) >= 10 else None
+    if s is None:
         return None
-    i, n = 10, int.from_bytes(b[8:10], "big")
-    for _ in range(n):   # compact wide string: ASCII one byte, 0x80 + 2 bytes, 0xC0 + 4 bytes
-        if i >= len(b):
-            return None
-        i += 3 if b[i] == 0x80 else 5 if b[i] == 0xC0 else 1
-    i += 11
+    i = s[1] + 11
     return {"instance": f"0x{b[2:6].hex()}", "area_hash": f"0x{b[6:8].hex()}",
             "level": b[i] if i < len(b) else None}
 
@@ -100,7 +96,7 @@ def markers(base, t0):
             continue
         if isinstance(m, dict) and "marker" in m:
             out.append({"marker": m["marker"], "label": m.get("label") or "", "time": m.get("time"),
-                        "t": ms_since(t0, m.get("time"))})
+                        "t": ms_since(t0, m.get("time")), "part": None, "seq": None})
     return out
 
 
@@ -246,13 +242,14 @@ def session_text(sm):
     lines.append(f"zones: {len(sm.get('zones', []))}  (area hash = WorldAreas.HASH16; level 0 = the area's own level)")
     for z in sm.get("zones", []):
         lines.append(f"  zone {z['zone']:3} area {z.get('area_hash')} level {z.get('level')} conn {z['conn']}  "
-                     f"part {z['part']} seq {z['first_seq']}-{z['last_seq']}  t {z['t_start'] / 1000:.3f}-"
+                     f"part {z['part']}" + (f"-{z['last_part']}" if z["last_part"] != z["part"] else "")
+                     + f" seq {z['first_seq']}-{z['last_seq']}  t {z['t_start'] / 1000:.3f}-"
                      f"{z['t_end'] / 1000:.3f} s  {z['messages']} messages  at {z['time']}"
                      + (f"  video {z['video']}" if z.get("video") else "")
                      + (f"  markers {', '.join(map(str, z['markers']))}" if z["markers"] else ""))
     for m in sm.get("markers", []):
         lines.append(f"marker {m['marker']} {m['label']!r}: at {m['time']}"
-                     + (f", t {m['t'] / 1000:.3f} s, part {m['part']} seq {m['seq']}" if "seq" in m else "")
+                     + (f", t {m['t'] / 1000:.3f} s, part {m['part']} seq {m['seq']}" if m.get("seq") is not None else "")
                      + (f", video {m['video']}" if m.get("video") else ""))
     lines.append(f"scrub: {sm['scrub']}   check: {sm['check']}")
     lines += [f"  LEAK  {t}" for t in sm.get("summary_check", [])]

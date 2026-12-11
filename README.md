@@ -39,7 +39,7 @@ troubleshooting, and [validating a new game version](docs/new-game-version.md).
    this game build is a verified one (`client_version.py`, see "Verified client versions") and that the hooks fit it
    (`capture_sigs.py`), and asks for a full or a sample capture.
 3. Start the game when told; the recorder attaches as it starts, so the login is recorded too.
-4. Play. In the launcher window: **M** = marker (a numbered mark at that moment, e.g. right before you open a box;
+4. Play. In the launcher window: **M** = marker (a numbered mark at that moment, within about 0.3 s, e.g. right before you open a box;
    asks an optional label; an OBS chapter marker <n>), **N** = next item (ends the current part, asks an optional label,
    goes on recording), **C** = check the current part, **S** = stop cleanly. **Stop with S before closing the game.**
 5. At S it scrubs all parts again, decodes them and checks every part (OK / WAIT / LEAK / UNVERIFIED), then writes a session
@@ -217,7 +217,8 @@ in time order: area hash (the WorldAreas `HASH16`; the summary has no area names
 the game data), area level (0 = the area's own level), connection, the part and `seq` range, `t` range, message
 count, wall-clock and video time, and the markers made in it. Each marker (`capture-<t>.markers.txt`: number, UTC
 time, label) gets the last record at or before it (part, `seq`, `t`) and its video time. Labels are scrubbed and
-checked like the other text files: don't type names into them.
+checked like the other text files: don't type names into them. A marker's time is when the launcher reads the M key:
+within about 0.3 s of the press, or when a running C check or N ends if you press M during one.
 
 ## Other limits
 
