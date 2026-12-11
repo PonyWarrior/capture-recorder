@@ -403,6 +403,39 @@ def marker_obj(line, first=False):
     return m
 
 
+def json_strings(line):
+    """Every string (keys too) of a line that is JSON but not record.ps1's shape, decoded: a name written as \\u
+    escapes is only seen this way. [] if the line is not JSON."""
+    out = []
+
+    def walk(v):
+        if isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x)
+        elif isinstance(v, dict):
+            for k, x in v.items():
+                out.append(k)
+                walk(x)
+    try:
+        walk(json.loads(line.lstrip("\ufeff")))
+    except (ValueError, RecursionError):
+        return []
+    return out
+
+
+def scrub_json(v, names):
+    """v with learned names and local paths scrubbed in every string (keys too)."""
+    if isinstance(v, str):
+        return scrub_local(scrub_text(v, names))
+    if isinstance(v, list):
+        return [scrub_json(x, names) for x in v]
+    if isinstance(v, dict):
+        return {scrub_json(k, names): scrub_json(x, names) for k, x in v.items()}
+    return v
+
+
 def marker_text(text):
     """The user-supplied text of a .markers.txt file (labels, and any non-JSON lines), without the JSON keys or
     UTC timestamps so learned names like 'Mark' or 'Tim' don't match the structure itself."""
@@ -412,6 +445,7 @@ def marker_text(text):
         if m is None:
             if line.strip():
                 out.append(line)
+                out += json_strings(line)   # the decoded text of an out-of-shape JSON line
             continue
         for k, v in m.items():
             if isinstance(v, str) and not (k == "time" and ISO_TIME.fullmatch(v)):
@@ -425,7 +459,14 @@ def scrub_markers(text, names):
     for i, line in enumerate(re.findall(r"[^\n]*\n|[^\n]+$", text)):   # \n only, as marker_text
         m = marker_obj(line, first=i == 0)
         if m is None:
-            out.append(scrub_local(scrub_text(line, names)))
+            text_line = scrub_local(scrub_text(line, names))
+            if any(scrub_local(scrub_text(s, names)) != s for s in json_strings(line)):   # a name in \u escapes
+                try:
+                    eol = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
+                    text_line = json.dumps(scrub_json(json.loads(line.lstrip("\ufeff")), names)) + eol
+                except (ValueError, RecursionError):
+                    pass
+            out.append(text_line)
             continue
         changed = False
         for k, v in list(m.items()):

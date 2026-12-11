@@ -803,13 +803,20 @@ class Summary(unittest.TestCase):
             self.assertIn("zone   2 area 0x02e1 level 83 conn 3  part 2 seq 8-10", text)
             self.assertIn("marker 1 'box'", text)
             self.assertIn("marker 3 '': at 2026-12-09T09:59:59.000Z, video 0:00:01.000\n", text)
-            # a name learned from the records in a label: the check says LEAK, the scrub blanks it
-            Path(f"{base}.markers.txt").write_text(json.dumps({"marker": 1, "time": at(4), "label": "Mark_Name"}) + "\n",
-                                                   encoding="utf-8")
-            self.assertTrue(any(s == "LEAK" and ".markers.txt" in t
-                                for s, t in check_capture.check_path(Path(f"{base}.jsonl"))))
+            self.assertEqual([(x["zone"], x["time"]) for x in m][2:], [(None, "2026-12-09T09:59:59.000Z"), (None, None)])
+            self.assertEqual([x["zone"] for x in m][:2], [1, 2])   # time "x": not shown
+            self.assertIn("part 2 seq 8, zone 2, video", text); self.assertIn("marker 4 '': at None\n", text)
+            # a name learned from the records in a label: the check says LEAK, the scrub blanks it; the same name as
+            # \\u escapes in a line not in record.ps1's shape: the check sees it, the scrub removes it
+            for text in ('{"marker": 2, "note": "\\u004dark_Name"}\n',
+                         json.dumps({"marker": 1, "time": at(4), "label": "Mark_Name"}) + "\n"
+                         + '{"marker": 2, "note": "\\u004dark_Name"}\n'):
+                Path(f"{base}.markers.txt").write_text(text, encoding="utf-8")
+                self.assertTrue(any(s == "LEAK" and ".markers.txt" in t
+                                    for s, t in check_capture.check_path(Path(f"{base}.jsonl"))), text)
             scrub_capture.scrub_files([Path(f"{base}.jsonl"), Path(f"{base}-part2.jsonl")])
-            self.assertNotIn("Mark_Name", Path(f"{base}.markers.txt").read_text(encoding="utf-8"))
+            lines = Path(f"{base}.markers.txt").read_text(encoding="utf-8").splitlines()
+            self.assertNotIn("Mark_Name", repr([json.loads(x) for x in lines]))
             self.assertFalse([x for x in check_capture.check_path(Path(f"{base}.jsonl")) if x[0] == "LEAK"])
 
 

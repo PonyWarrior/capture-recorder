@@ -61,7 +61,7 @@ def ms_since(t0, iso):
     try:
         a, b = (datetime.datetime.fromisoformat(x.replace("Z", "+00:00")) for x in (t0, iso))
         return round((b - a).total_seconds() * 1000)
-    except (AttributeError, TypeError, ValueError, OverflowError):   # TypeError: one of them has no offset
+    except (ValueError, OverflowError):   # a day 31 in February, a year past 9999 after the offset
         return None
 
 
@@ -114,7 +114,7 @@ def markers(base, t0):
             continue
         if m["marker"] in by_n:
             continue
-        time = m["time"] if isinstance(m["time"], str) else None   # not NaN, a number or an object
+        time = m["time"] if isinstance(m["time"], str) and scrub_capture.ISO_TIME.fullmatch(m["time"]) else None   # as written: no other text
         by_n[m["marker"]] = {"marker": m["marker"], "label": label, "time": time,
                              "t": ms_since(t0, time), "part": None, "seq": None}
         out.append(by_n[m["marker"]])
@@ -166,6 +166,7 @@ def zone_index(visits, marks, obs, t0):
         v["markers"] = []
     for m in marks:
         k = bisect.bisect_right(starts, m["t"]) if m["t"] is not None else 0
+        m["zone"] = out[k - 1]["zone"] if k else None
         if k:
             out[k - 1]["markers"].append(m["marker"])
     for m in marks:
@@ -306,6 +307,7 @@ def session_text(sm):
     for m in sm.get("markers", [])[:LIST_MAX]:
         lines.append(f"marker {m['marker']} {m['label']!r}: at {m['time']}"
                      + (f", t {m['t'] / 1000:.3f} s, part {m['part']} seq {m['seq']}" if m.get("seq") is not None else "")
+                     + (f", zone {m['zone']}" if m.get("zone") else "")
                      + (f", video {m['video']}" if m.get("video") else ""))
     lines += more(sm.get("markers", []))
     lines.append(f"scrub: {sm['scrub']}   check: {sm['check']}")

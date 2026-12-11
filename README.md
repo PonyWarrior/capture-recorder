@@ -218,9 +218,9 @@ the game data), area level (0 = the area's own level), connection, the part and 
 count, wall-clock and video time, and the markers made in it (a marker is in the last zone that started at or before
 it, also during the loading to the next one). Each marker (`capture-<t>.markers.txt`: number, UTC
 time; saved at the key press, the label you type after it as a second line) gets the latest record at or before it
-(its part and `seq`; the marker's `t` is its own time) and its video time. Labels are scrubbed and
+(its part and `seq`; the marker's `t` is its own time), its zone and its video time. Labels are scrubbed and
 checked like the other text files (the label values only, not the JSON keys; a line not in the recorder's own shape is
-scrubbed and checked whole): don't type names into them. A marker's time is when the launcher reads the M key:
+scrubbed and checked whole, also its decoded strings): don't type names into them. A marker's time is when the launcher reads the M key:
 within about 0.3 s of the press, or when a running C check or N ends if you press M during one. Keys typed while the
 marker is saved start its label (Enter ends it, Backspace edits it, up to 200 characters; keys still waiting after
 Enter are ignored, not run); Ctrl+C stops the recording, also at the

@@ -160,6 +160,8 @@ function Poll {
 }
 # Returns a key (S, N, C, M) typed alone as the label, or S for Ctrl+C, for the loop to run next; else ''.
 function Marker {
+    # the state again just before writing: the game may have closed since the key (the final scrub rewrites the file)
+    if ((Poll) -ne 'recording') { Say 'Not recording: the game closed.' Yellow; return '' }
     $script:markerN++
     $n = $script:markerN
     # invariant culture: some cultures (fi-FI) write the time with dots, which no reader parses
@@ -188,7 +190,7 @@ function Marker {
                 $typed = $typed.Substring(0, $typed.Length - $cut); if ($echo) { Write-Host -NoNewline "`b `b" }
             }
         }
-        elseif (-not [char]::IsControl($k.KeyChar) -and $typed.Length -lt 200) { $typed += $k.KeyChar; if ($echo) { Write-Host -NoNewline $k.KeyChar } }
+        elseif (-not [char]::IsControl($k.KeyChar) -and $typed.Length -lt 200 -and ($typed.Length -lt 199 -or -not [char]::IsHighSurrogate($k.KeyChar))) { $typed += $k.KeyChar; if ($echo) { Write-Host -NoNewline $k.KeyChar } }
     }
     # keys still waiting after Enter (a pasted second line, typing on) are not commands: drop them, Ctrl+C still stops
     $ignored = 0; $stop = $false
@@ -259,8 +261,10 @@ try {
             $key = "$($k.Key)"
             if ($key -eq 'M') {
                 if ($state -ne 'recording') { Say "Not recording$(if ($state -eq 'waiting') { ' yet: start the game first' } else { ': the game closed' })." Yellow }
-                else { do { $key = Marker } while ($key -eq 'M' -and (Poll) -eq 'recording'); Poll | Out-Null }   # an M label: the next marker; the state again for an N label
-                if ($key -eq 'M') { Say 'Not recording: the game closed.' Yellow }
+                else {   # an M label: the next marker; the state again for an N label
+                    do { $key = Marker } while ($key -eq 'M' -and (Poll) -eq 'recording'); Poll | Out-Null
+                    if ($key -eq 'M') { Say 'Not recording: the game closed.' Yellow }
+                }
             }
             if ($key -eq 'S' -or $ctrlC) { $userStop = $true; break }
             if ($key -eq 'C') { Check | Out-Null; Say ''; Say "Recording part $part ... (M = marker, N = next item, C = check, S = stop)" }
