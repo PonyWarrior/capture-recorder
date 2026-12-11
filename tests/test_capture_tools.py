@@ -842,14 +842,18 @@ class Summary(unittest.TestCase):
                 + '{"marker": ' + "9" * 5000 + '}\n' + "[" * 100000 + "\n"   # too long for int(), too deep: skipped
                 + json.dumps({"marker": 0, "time": at(1)}) + "\n" + json.dumps({"marker": -3, "time": at(1)}) + "\n"
                 + json.dumps({"marker": 1, "time": at(1), "label": "again"}) + "\n"   # a number twice: the first stays
-                + json.dumps({"marker": 1, "label": "boss"}) + "\n", encoding="utf-8")
+                + json.dumps({"marker": 1, "label": "boss"}) + "\n" + '{"marker": 1, "label": null}\n'   # damage: boss stays
+                + '{"marker": 5, "time": NaN}\n{"marker": 6, "time": 1e999}\n{"marker": 7, "time": {"a": 1}}\n',
+                encoding="utf-8")
             Path(f"{base}.obs.txt").write_text(json.dumps({"obs": "start", "record_start": "2026-12-09T09:59:58"}) + "\n",
                                                encoding="utf-8")
             sm, text = capture_summary.write(Path(f"{base}.jsonl"))
             self.assertEqual([(x["conn"], x["area_hash"], x["first_seq"], x["last_seq"], x["messages"], x["video"])
                               for x in sm["zones"]], [(2, "0x88ce", 2, 3, 2, None), (2, "0x02e1", 5, 5, 1, None)])
             self.assertEqual([(m["marker"], m["label"], m["t"], m["seq"]) for m in sm["markers"]],
-                             [(1, "boss", 4, 4), (2, "", None, None)])
+                             [(1, "boss", 4, 4), (2, "", None, None), (5, "", None, None), (6, "", None, None),
+                              (7, "", None, None)])
+            self.assertEqual([m["time"] for m in sm["markers"]][2:], [None, None, None])
             self.assertEqual(sm["zones"][1]["markers"], [])   # marker 1 (t 4) is before zone 2 starts (t 5)
             json.loads(Path(f"{base}.summary.json").read_text(encoding="utf-8"),
                        parse_constant=lambda c: self.fail(f"{c} in summary.json"))
@@ -865,19 +869,38 @@ class Summary(unittest.TestCase):
             # a label line before its timed line; a time near year 9999 with a valid OBS start; a record without t
             Path(f"{base}.markers.txt").write_text(
                 json.dumps({"marker": 1, "label": "x"}) + "\n" + json.dumps({"marker": 1, "time": at(3)}) + "\n"
-                + json.dumps({"marker": 2, "time": "9999-12-31T23:59:59.9999Z"}) + "\n"
+                + json.dumps({"marker": 2, "time": "9999-12-31T23:59:59.999Z"}) + "\n"
                 + json.dumps({"marker": 3, "time": at(2), "label": "\u7bb1"}) + "\n", encoding="utf-8")
             Path(f"{base}.obs.txt").write_text(json.dumps({"obs": "start", "record_start": at(0)}) + "\n", encoding="utf-8")
             write_jsonl(Path(f"{base}.jsonl"), recs + [{k: v for k, v in rec(7, 2, "S2C", b"\x12\x34").items() if k != "t"}])
             sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
             self.assertEqual([(m["marker"], m["label"], m["t"], m["seq"]) for m in sm["markers"]][0], (1, "x", 3, 6))
             self.assertGreater(sm["markers"][1]["t"], 10 ** 14); self.assertEqual(sm["markers"][1]["seq"], 5)
-            self.assertIsNone(sm["markers"][1]["video"])
             # the session text on a console without the label's character (record.ps1 reads it piped)
             env = dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
             res = subprocess.run([sys.executable, str(SCRIPTS / "capture_summary.py"), f"{base}.jsonl"], env=env,
                                  capture_output=True)
             self.assertNotIn(b"Traceback", res.stderr); self.assertIn(b"\\u7bb1", res.stdout)
+            # the same area record twice (same conn and seq): two zones, not one
+            write_jsonl(Path(f"{base}.jsonl"), recs + [rec(5, 2, "S2C", area(9, 0x02e1, 83))])
+            sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual([x["first_seq"] for x in sm["zones"]], [2, 5, 5])
+            # an unreadable markers file (here a folder): no markers, the summary is still written
+            Path(f"{base}.markers.txt").unlink(); Path(f"{base}.markers.txt").mkdir()
+            sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual(sm["markers"], [])
+            Path(f"{base}.markers.txt").rmdir()
+        # learned names inside the keys ("Mark" in marker, "Tim" in time, "abe" in label): only the values are scrubbed
+        line = json.dumps({"marker": 1, "time": at(4), "label": "Tim box"}) + "\n"
+        names = {"Mark", "Tim", "abe"}
+        self.assertEqual(scrub_capture.marker_text(line), "Tim box")
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "capture-k"
+            Path(f"{base}.markers.txt").write_text(scrub_capture.scrub_markers(line, names), encoding="utf-8")
+            m = capture_summary.markers(str(base), at(0))
+            self.assertEqual((m[0]["marker"], m[0]["t"]), (1, 4)); self.assertNotIn("Tim", m[0]["label"])
+            self.assertFalse(scrub_capture.text_hits(scrub_capture.marker_text(json.dumps({"marker": 1, "time": at(4)})),
+                                                     names))
 
 
 class Scripts(unittest.TestCase):

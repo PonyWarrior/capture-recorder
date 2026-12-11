@@ -148,27 +148,32 @@ function Marker {
     if ($obs) { Py (Join-Path $here 'obs_sync.py') $p marker "marker $n" | ForEach-Object { Say "  $_" } }
     # keys typed during the OBS call are the start of the label (a label typed at once must not stop the recording);
     # only Ctrl+C stops, Enter ends the label
-    $typed = ''; $done = $false
-    while (-not $done -and [Console]::KeyAvailable) {
+    # The label prompt reads keys the same way (not Read-Host), so Ctrl+C stops there too and Backspace edits it all.
+    $typed = ''; $echo = $false
+    while ($true) {
+        if (-not $echo -and -not [Console]::KeyAvailable) {   # the OBS call is over and no key is waiting: prompt
+            Write-Host -NoNewline "Marker $n at $time. Short label (Enter = none; S, N, C or M alone = no label, run that key): $typed"
+            $echo = $true
+        }
         $k = [Console]::ReadKey($true)
-        if ($k.Key -eq 'C' -and ($k.Modifiers -band [ConsoleModifiers]::Control)) { Say "Marker $n saved; stopping." Green; return 'S' }
-        elseif ($k.Key -eq 'Enter') { $done = $true }
-        elseif ($k.Key -eq 'Backspace') { if ($typed) { $typed = $typed.Substring(0, $typed.Length - 1) } }
-        elseif (-not [char]::IsControl($k.KeyChar)) { $typed += $k.KeyChar }
+        if ($k.Key -eq 'C' -and ($k.Modifiers -band [ConsoleModifiers]::Control)) {
+            if ($echo) { Write-Host '' }
+            Say "Marker $n saved; stopping." Green; return 'S'
+        }
+        elseif ($k.Key -eq 'Enter') { if ($echo) { Write-Host '' }; break }
+        elseif ($k.Key -eq 'Backspace') {
+            if ($typed) { $typed = $typed.Substring(0, $typed.Length - 1); if ($echo) { Write-Host -NoNewline "`b `b" } }
+        }
+        elseif (-not [char]::IsControl($k.KeyChar)) { $typed += $k.KeyChar; if ($echo) { Write-Host -NoNewline $k.KeyChar } }
     }
-    $ask = "Marker $n at $time. Short label (Enter = none; S, N, C or M alone = no label, run that key): "
-    if ($done) { $label = $typed.Trim() }
-    else {
-        Write-Host -NoNewline "$ask$typed"
-        # "$(...)": Read-Host gives $null when the input is closed
-        $label = "$typed$(Read-Host)".Trim()
-    }
+    $label = $typed.Trim()
     if ('S', 'N', 'C', 'M' -contains $label) { return $label.ToUpper() }
+    $shown = ''
     if ($label) {
-        try { Add-Content "$p.markers.txt" -Encoding utf8 (@{ marker = $n; label = $label } | ConvertTo-Json -Compress) }
+        try { Add-Content "$p.markers.txt" -Encoding utf8 (@{ marker = $n; label = $label } | ConvertTo-Json -Compress); $shown = " ($label)" }
         catch { Say "Label not saved ($($_.Exception.Message)); marker $n is." Red }
     }
-    Say "Marker $script:markerN saved. Recording part $part ... (M = marker, N = next item, C = check, S = stop)" Green
+    Say "Marker $n saved$shown. Recording part $part ... (M = marker, N = next item, C = check, S = stop)" Green
     return ''
 }
 
@@ -228,7 +233,7 @@ try {
                     Say 'Check (C) once you are in town and have walked a few steps, and again after your first zone change.'
                     Say 'Several items in one session: after each item press N (the item is saved and checked, recording goes on).'
                 }
-                elseif ($l -match '^\{"detached"') { Big 'The game closed or restarted: recording ended.' Yellow }
+                elseif ($l -match '^\{"detached"') { $state = 'detached'; Big 'The game closed or restarted: recording ended.' Yellow }
             }
             $lastLine = $lines.Count
         }
@@ -237,13 +242,13 @@ try {
             $ctrlC = $k.Key -eq 'C' -and $k.Modifiers -band [ConsoleModifiers]::Control
             $key = "$($k.Key)"
             if ($key -eq 'M') {
-                if ($state -ne 'recording') { Say 'Not recording yet: start the game first.' Yellow }
+                if ($state -ne 'recording') { Say "Not recording$(if ($state -eq 'waiting') { ' yet: start the game first' } else { ': the game closed' })." Yellow }
                 else { do { $key = Marker } while ($key -eq 'M') }   # an M label: the next marker
             }
             if ($key -eq 'S' -or $ctrlC) { $userStop = $true; break }
             if ($key -eq 'C') { Check | Out-Null; Say ''; Say "Recording part $part ... (M = marker, N = next item, C = check, S = stop)" }
             if ($key -eq 'N') {
-                if ($state -ne 'recording') { Say 'Not recording yet: start the game first.' Yellow } else { NextPart }
+                if ($state -ne 'recording') { Say "Not recording$(if ($state -eq 'waiting') { ' yet: start the game first' } else { ': the game closed' })." Yellow } else { NextPart }
             }
         }
         Start-Sleep -Milliseconds 300

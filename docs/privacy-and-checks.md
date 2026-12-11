@@ -88,5 +88,5 @@ The checks can only find what the scrubber knows about. Read the
    ```
 
    Run it for each name, on each `.jsonl` part and on the sibling text files (`.log`, `.timeline.txt`, `.summary.txt`,
-   `.session.txt`, `.summary.json`, `.parts.txt`).
+   `.session.txt`, `.summary.json`, `.parts.txt`, `.markers.txt`, `.obs.txt`).
 3. Share only the files you need. Never share `obs.json`, and check videos separately: the recorder doesn't touch them.

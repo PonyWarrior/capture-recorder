@@ -48,10 +48,11 @@ def pii(recs, kind, texts=None, context=(), names=(), header_path=None):
     if bad:
         out.append(("LEAK", f"character list: {len(bad)} records not scrubbed"))
     for name, text in (texts or {}).items():
-        hits = {n for _, _, n in scrub_capture.text_hits(text, s.names)}
+        scan = scrub_capture.marker_text(text) if name.endswith(".markers.txt") else text
+        hits = {n for _, _, n in scrub_capture.text_hits(scan, s.names)}
         if hits:
             out.append(("LEAK", f"{name}: {len(hits)} names learned from the capture; run scrub_capture.py"))
-        if name.endswith(scrub_capture.LOCAL) and scrub_capture.local_hits(text):
+        if (name.endswith(scrub_capture.LOCAL) or name.endswith(".markers.txt")) and scrub_capture.local_hits(scan):
             out.append(("LEAK", f"{name}: this PC's home folder or user name; run scrub_capture.py"))
     if header_path:
         if scrub_capture.text_hits(header_path, s.names):
@@ -160,7 +161,7 @@ def check_path(path):
     context = list(slim(path, s, n))
     stem = str(path.with_suffix(""))
     texts = {Path(stem + e).name: Path(stem + e).read_text(encoding="utf-8", errors="replace")
-             for e in scrub_capture.SIBLINGS if Path(stem + e).exists()}
+             for e in scrub_capture.SIBLINGS if Path(stem + e).is_file()}
     head = scrub_capture.header(path)
     hp = head.get("path") if isinstance(head, dict) and isinstance(head.get("path"), str) else None
     return [client(head)] + check(recs, texts, context, s.names, n[0], header_path=hp)

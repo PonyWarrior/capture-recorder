@@ -91,7 +91,7 @@ def markers(base, t0):
     out, by_n, labels = [], {}, {}
     try:
         text = Path(base + ".markers.txt").read_text(encoding="utf-8-sig", errors="replace")   # PowerShell 5 BOM
-    except FileNotFoundError:
+    except OSError:   # missing or unreadable (a folder, a lock): no markers, the summary goes on
         return out
     for line in text.splitlines():
         try:
@@ -102,13 +102,15 @@ def markers(base, t0):
             continue
         label = m.get("label")
         label = label if isinstance(label, str) else ""   # record.ps1 writes strings: anything else is damage
-        if "time" not in m:   # a label line, applied after the loop
-            labels[m["marker"]] = label
+        if "time" not in m:   # a label line, applied after the loop; record.ps1 never writes an empty one
+            if label:
+                labels[m["marker"]] = label
             continue
         if m["marker"] in by_n:
             continue
-        by_n[m["marker"]] = {"marker": m["marker"], "label": label, "time": m.get("time"),
-                             "t": ms_since(t0, m.get("time")), "part": None, "seq": None}
+        time = m["time"] if isinstance(m["time"], str) else None   # not NaN, a number or an object
+        by_n[m["marker"]] = {"marker": m["marker"], "label": label, "time": time,
+                             "t": ms_since(t0, time), "part": None, "seq": None}
         out.append(by_n[m["marker"]])
     for n, label in labels.items():
         if n in by_n:
@@ -148,7 +150,7 @@ def client(exe, hooks):
 def zone_index(visits, marks, obs, t0):
     """One entry per zone visit (instance connection with an S2C 0x001d), in time order, numbered from 1, with its
     wall-clock and video times and the markers made in it."""
-    out = sorted(visits.values(), key=lambda v: v["t_start"])
+    out = sorted(visits, key=lambda v: v["t_start"])
     for n, v in enumerate(out, 1):
         v["zone"] = n
         v["time"] = at(t0, v["t_start"])
@@ -183,7 +185,7 @@ def summarize(first, exe=None, scrub=None):
     s = scrub_capture.Scrubber()   # connection kinds only (the records are already scrubbed)
     t0 = rec.get("t0")
     marks = markers(base, t0)
-    out_parts, zones, visits, cur = [], [], {}, {}   # visits: (conn, seq of its 0x001d) -> zone; cur: conn -> zone
+    out_parts, zones, visits, cur = [], [], [], {}   # visits: one per instance 0x001d; cur: conn -> its zone
     mt = sorted({m["t"] for m in marks if m["t"] is not None})
     latest = {}   # k -> the latest (t, seq, part) record with mt[k-1] < t <= mt[k]
     for i, p in enumerate(parts):
@@ -199,9 +201,9 @@ def summarize(first, exe=None, scrub=None):
                 continue
             # each instance S2C 0x001d starts a zone, also a second one on the same connection
             if kind == "instance" and r["dir"] == "S2C" and mid == "0x001d":
-                v = cur[r["conn"]] = visits[(r["conn"], r["seq"])] = {
-                    "conn": r["conn"], **(area(bytes.fromhex(r["hex"])) or {}), "part": i + 1,
-                    "first_seq": r["seq"], "t_start": r["t"], "messages": 0}
+                v = cur[r["conn"]] = {"conn": r["conn"], **(area(bytes.fromhex(r["hex"])) or {}), "part": i + 1,
+                                      "first_seq": r["seq"], "t_start": r["t"], "messages": 0}
+                visits.append(v)
             elif kind == "instance" and r["dir"] == "C2S" and mid == "0x000f":   # an opener: no zone until its 0x001d
                 cur.pop(r["conn"], None)
                 v = None
