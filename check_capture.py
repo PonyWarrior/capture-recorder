@@ -6,7 +6,8 @@ recording, and is what record.ps1 runs.)
 Prints one line per check: OK, WAIT (not seen yet: play on), LEAK (recorded what a capture must not
 hold, a secret or identifiable information: delete the files, or run scrub_capture.py for the identifiable
 information) or UNVERIFIED (the header's client build is newer than every build in verified-versions.json and not
-listed; a capture without a header is from before the version check, so from a past build: OK).
+listed, has no link time, or the header can't be read; a capture without a header is from before the version
+check, so from a past build: OK).
 Exit code: 0 all OK, 2 something still missing, 1 a LEAK, 3 UNVERIFIED (and no LEAK).
 """
 import copy
@@ -173,8 +174,8 @@ def client(build):
     try:
         e = client_version.verify(build)
     except client_version.NotVerified:
-        return "UNVERIFIED", (f"client build newer than every verified build: {client_version.describe(build)}; "
-                              + client_version.HINT)
+        return "UNVERIFIED", (f"client build not verified ({client_version.why(build)}): "
+                              f"{client_version.describe(build)}; {client_version.HINT}")
     if e["game_version"] is None:
         return "OK", (f"client build not newer than verified {e['not_newer_than']} "
                       f"({client_version.describe(build)})")

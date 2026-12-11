@@ -51,9 +51,12 @@ while ($true) {
 Say "      Game: $exe"
 # only builds listed in verified-versions.json (README.md, 'Verified client versions'); run.py checks again
 $ver = @(Py (Join-Path $here 'client_version.py') $exe)
-if ($LASTEXITCODE -ne 0) {
+$verCode = $LASTEXITCODE
+if ($verCode -ne 0) {
     $ver | ForEach-Object { Say "      $_" Yellow }
-    Quit 'This client build is newer than every verified build: the recorder only records verified builds (see above).'
+    # client_version.py: 1 not verified, anything else the exe couldn't be read
+    if ($verCode -eq 1) { Quit 'This client build is not verified: the recorder only records verified builds (see above).' }
+    Quit "The game exe couldn't be read, so its build can't be checked (see above)."
 }
 $sigs = @(Py (Join-Path $here 'capture_sigs.py') $exe)
 $sigOk = $LASTEXITCODE -eq 0 -and @($sigs | Where-Object { $_ -match '1 match\(es\)' }).Count -eq 3 -and -not ($sigs -match 'UNKNOWN')

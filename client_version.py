@@ -95,6 +95,15 @@ def link(b):
     return val if 0 < val <= 0xFFFFFFFF else None
 
 
+def why(build):
+    """Why verify() refused a build that isn't listed: only a build with a link time can be compared."""
+    if not isinstance(build, dict) or not isinstance(build.get("sha256"), str) or not build["sha256"]:
+        return "invalid build info"
+    if link(build) is None:
+        return "no link time, so it can't be compared with the verified builds"
+    return "newer than every verified build"
+
+
 def verify(build, entries=None):
     """The entry that verifies this build (same SHA-256 and file version), else, for a build not newer than the newest
     verified one (PE link time: the official exe has no version resource), {"game_version": None, "not_newer_than":
@@ -109,8 +118,7 @@ def verify(build, entries=None):
     newest = max((e for e in entries if link(e) is not None), key=link, default=None)
     if newest and link(build) is not None and link(build) <= link(newest):
         return {"game_version": None, "not_newer_than": newest["game_version"]}
-    lines = [f"client build not verified for recording (newer than every verified build): {describe(build)}",
-             "verified builds:"]
+    lines = [f"client build not verified for recording ({why(build)}): {describe(build)}", "verified builds:"]
     lines += [f"  {e['game_version']}: {describe(e)} (verified {e['verified']})" for e in entries] or ["  none"]
     lines.append(HINT[0].upper() + HINT[1:] + ".")
     raise NotVerified("\n".join(lines))
