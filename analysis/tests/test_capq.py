@@ -33,6 +33,16 @@ class Decoders(unittest.TestCase):
         self.assertEqual(decoders.ci(b'\x7f', 0), (-1, 1))
         self.assertEqual(decoders.ci(b'\xbf\xff', 0), (-1, 2))
         self.assertEqual(decoders.ci(b'\x05', 0), (5, 1))
+        self.assertEqual(decoders.cu(b'\xc1\x02\x03', 0), (0x10203, 3))
+        self.assertEqual(decoders.cu(b'\xe1\x02\x03\x04', 0), (0x1020304, 4))
+        self.assertEqual(decoders.ci(b'\xdf\xff\xff', 0), (-1, 3))
+        self.assertEqual(decoders.ci(b'\xef\xff\xff\xff', 0), (-1, 4))
+        self.assertEqual(decoders.ci(b'\xf0\xff\xff\xff\xfe', 0), (-2, 5))
+
+    def test_every_decoder_on_empty_body(self):   # an error dict, never an exception
+        for key in decoders.DECODERS:
+            r = decoders.decode(key.startswith("S2C"), msg(int(key.split()[1], 16), b''))
+            self.assertIn("error", r, key)
 
     def test_area_info(self):
         a = decoders.area_info(area_msg(7, 0x1234, 0))
@@ -92,7 +102,7 @@ class Session(unittest.TestCase):
                 f.write(json.dumps({"seq": seq, "t": t, "dir": d_, "conn": conn, "len": len(b), "hex": b.hex()}) + "\n")
         with open(os.path.join(logs, "capture-20000101-000000.summary.json"), "w", encoding="utf-8") as f:
             json.dump({"recorder": {"t0": "2000-01-01T00:00:10Z"}, "obs": [{"record_start": "2000-01-01T00:00:08Z"}]}, f)
-        self.args = ["--logs", logs, "--cache", self.cache, "--client-db", self.dbp, "--game-files", os.path.join(d, "none.zip")]
+        self.args = ["--logs", logs, "--cache", self.cache, "--client-db", self.dbp]
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -117,6 +127,45 @@ class Session(unittest.TestCase):
         out = self.run_cli("find", "02cb", "--dec")
         self.assertIn('"x": 1, "y": 2', out)
         self.assertIn("folded noise: S>C 0x02c7 x1", self.run_cli("win", "0", "10"))
+        self.assertIn("len 28 00000010\n", self.run_cli("--head", "4", "find", "02cb"))   # options first work too
+
+    def test_without_names(self):   # no --client-db / --game-files: hashes instead of names
+        self.args = self.args[:4] + ["--client-db", self.dbp + ".typo"]
+        with contextlib.redirect_stderr(io.StringIO()) as err: self.run_cli("zones")
+        self.assertIn("not found, names off", err.getvalue())
+        self.assertIn("area 0x1234 ? (?)", self.run_cli("zones"))
+        self.assertIn(f"?{capq.H(MONSTER + '@5'):08x}", self.run_cli("ents"))
+
+    def test_bad_input(self):
+        logs = self.args[1]
+        with open(os.path.join(logs, "capture-20000101-000000-part3.jsonl"), "w", encoding="utf-8") as f:
+            for seq, b in enumerate([area_msg(4, 0x1234, 0)[:7], msg(0x02cb, b'\x00\x01'), b'\x01'], 7):
+                f.write(json.dumps({"seq": seq, "t": 6000, "dir": "S2C", "conn": 4, "len": len(b), "hex": b.hex()}) + "\n")
+            f.write('{"seq": 10, "t": 60')   # cut off mid-write
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            out = self.run_cli("zones")
+        self.assertIn("3 part(s), 10 records", out); self.assertIn("1 unreadable line", err.getvalue())
+        self.assertIn("0x02cb", self.run_cli("win", "5", "7", "--conn", "4"))   # a short create in a window
+        self.assertIn("0x????", self.run_cli("ids", "--conn", "4"))
+        for argv in (["ids", "--zone", "0"], ["ids", "--zone", "9"], ["find", "--head"], ["ids", "--zone", "x"]):
+            with self.assertRaises(SystemExit): capq.main(["20000101-000000", *argv, *self.args])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(capq.main(["20000101-000000", "find", *self.args]), 2)
+            self.assertEqual(capq.main(["20000101-000000", "win", "a", "b", *self.args]), 2)
+        with self.assertRaises(SystemExit): capq.main(["../x", "zones", *self.args])
+
+    def test_cache(self):
+        self.assertIn("7 records", self.run_cli("zones"))
+        other = os.path.join(self.tmp.name, "logs2"); os.makedirs(other)   # same session name, other folder
+        b = area_msg(1, 0x1234, 0)
+        with open(os.path.join(other, "capture-20000101-000000.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"seq": 0, "t": 0, "dir": "S2C", "conn": 1, "len": len(b), "hex": b.hex()}) + "\n")
+        self.args[1] = other
+        self.assertIn("1 part(s), 1 records", self.run_cli("zones"))
+        with open(os.path.join(self.cache, "capture-20000101-000000.bin"), "wb") as f: f.write(b'\x01garbage')
+        self.assertIn("1 part(s), 1 records", self.run_cli("zones"))   # a broken cache is rebuilt
+        with contextlib.redirect_stdout(io.StringIO()):
+            capq.names(); os.utime(self.dbp, ns=(0, 0)); self.assertTrue(capq.names())   # a changed input rebuilds
 
 
 if __name__ == "__main__":
