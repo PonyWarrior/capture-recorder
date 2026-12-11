@@ -100,15 +100,15 @@ def names():
     pk, src = os.path.join(CFG['cache'], "names.bin"), inputs([CFG['client_db'], CFG['game_files']])
     table = read_cache(pk, src)
     if table is not None: return table
-    rx = re.compile(r"Metadata/[A-Za-z0-9_/.\-]+"); paths, table = set(), {}
+    rx = re.compile(r"Metadata/[A-Za-z0-9_/.\-]+"); paths, table, ok = set(), {}, True
     with db() as c:
         if c:
             try: _db_paths(c, rx, paths)
             except sqlite3.Error as e:   # connect is lazy: a non-database file only fails here
-                print(f"capq: no names from --client-db ({e})", file=sys.stderr); c = None
+                print(f"capq: no names from --client-db ({e})", file=sys.stderr); c, ok = None, False
         try: _zip_paths(rx, paths)
         except (OSError, EOFError, zipfile.BadZipFile, zlib.error) as e:
-            print(f"capq: no names from --game-files ({e})", file=sys.stderr)
+            print(f"capq: no names from --game-files ({e})", file=sys.stderr); ok = False
         paths |= {p.rsplit('.', 1)[0] for p in paths if p.endswith(('.ot', '.ao', '.otc', '.aoc'))}
         for p in paths: table.setdefault(H(p), p)
         if c:
@@ -116,8 +116,8 @@ def names():
                 for (i,) in c.execute('select Id from MonsterVarieties'):   # monsters are created as "<variety>@<level>"
                     for lv in range(1, 101): table.setdefault(H(f'{i}@{lv}'), f'{i}@{lv}')
             except sqlite3.Error as e:
-                print(f"capq: no monster names ({e})", file=sys.stderr)
-    write_cache(pk, src, table)
+                print(f"capq: no monster names ({e})", file=sys.stderr); ok = False
+    if ok: write_cache(pk, src, table)   # a failed read (locked file, share down) must not stick in the cache
     return table
 
 
