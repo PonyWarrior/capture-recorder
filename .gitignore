@@ -4,3 +4,6 @@ __pycache__/
 *.pyc
 *.jsonl
 capture_decode.src
+frida/run_local.py
+analysis/cache/
+analysis/capq.local.json

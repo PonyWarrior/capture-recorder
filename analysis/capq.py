@@ -1,0 +1,261 @@
+"""capq: load a capture session once and query it (zones, entities, time windows, message ids, decoded messages).
+
+    python -I capq.py <session> zones
+    python -I capq.py <session> ents [name-substring] [--zone N]        entity lifetimes (create..remove), named
+    python -I capq.py <session> win <t_from> <t_to> [--all]             window dump, noise ids folded into counts
+    python -I capq.py <session> ids [--zone N]                          message counts per id with known names
+    python -I capq.py <session> find <hexid> [--head 48] [--dec]        every message of one id (--dec: decoded fields)
+  every command also takes --zone N (Nth zone of `zones`) or --conn N, and the path options below.
+<session>: capture-YYYYMMDD-HHMMSS, YYYYMMDD-HHMMSS, or a path to its first .jsonl. t is seconds since the recorder's
+t0 (as capture_decode.py); "video" is the OBS recording time (from <session>.obs.txt and .summary.json).
+
+Paths (options, else capq.local.json next to this file, paths in it relative to this folder, else the defaults):
+  --logs DIR        the recorder's logs folder (default ../logs)
+  --cache DIR       parsed-session and name caches; never commit it (default ./cache)
+  --client-db FILE  optional SQLite export of the game's data tables (WorldAreas, MonsterVarieties ...): area names and
+                    levels, entity names. Without it areas and entities show as hashes.
+  --game-files ZIP  optional zip of the game's .ot/.ao/... files: more entity names.
+Message meanings: messages-3.30.json (shared, hand-kept; add what you learn). Byte decoders: decoders.py.
+"""
+import collections, contextlib, datetime, json, os, pickle, re, sqlite3, struct, sys, zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import decoders  # noqa: E402
+
+CFG = {"logs": os.path.join(HERE, "..", "logs"), "cache": os.path.join(HERE, "cache"), "client_db": None, "game_files": None}
+
+
+def read_json(p):
+    with open(p, encoding='utf-8') as f: return json.load(f)
+
+
+def read_pickle(p):
+    with open(p, 'rb') as f: return pickle.load(f)
+
+
+def write_pickle(p, v):
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, 'wb') as f: pickle.dump(v, f)
+
+
+def configure(args):
+    """Fill CFG from capq.local.json, then from --logs/--cache/--client-db/--game-files (removed from args)."""
+    local = os.path.join(HERE, "capq.local.json")
+    if os.path.exists(local):
+        for k, v in read_json(local).items():
+            CFG[k] = os.path.normpath(os.path.join(HERE, v)) if v else None
+    for k in list(CFG):
+        v = opt(args, '--' + k.replace('_', '-'), None, str)
+        if v is not None: CFG[k] = v
+    for k in ("client_db", "game_files"):
+        if CFG[k] and not os.path.exists(CFG[k]): CFG[k] = None
+
+
+def murmur2(data, seed=0):
+    m = 0x5bd1e995; h = (seed ^ len(data)) & 0xffffffff; n = len(data) // 4
+    for i in range(n):
+        k = int.from_bytes(data[4 * i:4 * i + 4], 'little')
+        k = (k * m) & 0xffffffff; k ^= k >> 24; k = (k * m) & 0xffffffff
+        h = (h * m) & 0xffffffff; h ^= k
+    t = data[4 * n:]
+    if len(t) >= 3: h ^= t[2] << 16
+    if len(t) >= 2: h ^= t[1] << 8
+    if len(t) >= 1: h ^= t[0]; h = (h * m) & 0xffffffff
+    h ^= h >> 13; h = (h * m) & 0xffffffff; h ^= h >> 15
+    return h
+
+
+def H(path): return murmur2(bytes(ord(c) & 0xff for c in path))
+
+
+def db():
+    return contextlib.closing(sqlite3.connect(f"file:{CFG['client_db']}?mode=ro", uri=True) if CFG['client_db'] else None)
+
+
+def names():
+    """object type hash -> metadata path ("<MonsterVariety>@<level>" for monsters). Built once (~1 min), then cached."""
+    if not (CFG['client_db'] or CFG['game_files']): return {}
+    pk = os.path.join(CFG['cache'], "names.pkl")
+    if os.path.exists(pk): return read_pickle(pk)
+    rx = re.compile(r"Metadata/[A-Za-z0-9_/.\-]+"); paths, table = set(), {}
+    with db() as c:
+        if c: _db_paths(c, rx, paths)
+        _zip_paths(rx, paths)
+        paths |= {p.rsplit('.', 1)[0] for p in paths if p.endswith(('.ot', '.ao', '.otc', '.aoc'))}
+        for p in paths: table.setdefault(H(p), p)
+        if c:
+            for (i,) in c.execute('select Id from MonsterVarieties'):   # monsters are created as "<variety>@<level>"
+                for lv in range(1, 101): table.setdefault(H(f'{i}@{lv}'), f'{i}@{lv}')
+    write_pickle(pk, table)
+    return table
+
+
+def _db_paths(c, rx, paths):
+    for (t,) in c.execute("select name from sqlite_master where type='table'").fetchall():
+        for row in c.execute(f'select * from "{t}"'):
+            for v in row:
+                if isinstance(v, str) and 'Metadata/' in v: paths.update(rx.findall(v))
+
+
+def _zip_paths(rx, paths):
+    if not CFG['game_files']: return
+    with zipfile.ZipFile(CFG['game_files']) as z:
+        for n in z.namelist():
+            if n.endswith(('.ot', '.otc', '.ao', '.aoc', '.et', '.tgr', '.arm')):
+                raw = z.read(n); s = raw.decode('utf-16-le' if raw[:2] == b'\xff\xfe' else 'utf-8', 'ignore')
+                paths.update(rx.findall(s))
+                paths.update(p for p in re.findall(r'"([A-Za-z0-9_/]+)"', s) if p.count('/') >= 2)
+
+
+def knowledge():
+    k = read_json(os.path.join(HERE, "messages-3.30.json")); k.pop('_about', None)
+    return k
+
+
+def areas():
+    """WorldAreas.HASH16 -> (Id, Name, AreaLevel)."""
+    with db() as c:
+        return {h: (i, n, lv) for i, n, lv, h in c.execute('select Id, Name, AreaLevel, HASH16 from WorldAreas')} if c else {}
+
+
+class Session:
+    def __init__(self, name):
+        if name.endswith('.jsonl'):
+            self.logs, name = os.path.dirname(os.path.abspath(name)), os.path.basename(name)[:-6]
+        else:
+            self.logs = CFG['logs']
+        self.name = name if name.startswith('capture-') else 'capture-' + name
+        base = os.path.join(self.logs, self.name)
+        if not os.path.exists(base + '.jsonl'): raise SystemExit(f"no {base}.jsonl")
+        self.files = [base + '.jsonl'] + [f"{base}-part{i}.jsonl" for i in range(2, 100) if os.path.exists(f"{base}-part{i}.jsonl")]
+        self.off = video_offset(base)
+        self.recs = self._load()
+
+    def _load(self):
+        pk = os.path.join(CFG['cache'], self.name + '.pkl')
+        if os.path.exists(pk) and os.path.getmtime(pk) > max(os.path.getmtime(f) for f in self.files):
+            return read_pickle(pk)
+        out = load(self.files)
+        write_pickle(pk, out)
+        return out
+
+    def vt(self, t):
+        if self.off is None: return '--:--'
+        s = t + self.off; return f"{int(s // 60):02d}:{s % 60:06.3f}"
+
+    def zones(self):
+        return zones(self.recs, areas())
+
+
+def load(files):
+    """Records of all parts as (part, seq, t s, s2c, conn, id, bytes); records without bytes are skipped."""
+    out = []
+    for part, f in enumerate(files, 1):
+        with open(f, encoding='utf-8') as lines:
+            for line in lines:
+                r = json.loads(line)
+                if 'hex' not in r: continue
+                b = bytes.fromhex(r['hex'])
+                out.append((part, r['seq'], r['t'] / 1000, r['dir'] == 'S2C', r['conn'], int.from_bytes(b[:2], 'big') if len(b) >= 2 else -1, b))
+    return out
+
+
+def video_offset(base):
+    """video time = t + offset, offset = recorder t0 - OBS record start. None without OBS sync."""
+    try:
+        sm = read_json(base + '.summary.json')
+        rs = next(o['record_start'] for o in sm.get('obs', []) if o.get('record_start'))
+        p = lambda s: datetime.datetime.fromisoformat(s.replace('Z', '+00:00'))
+        return (p(sm['recorder']['t0']) - p(rs)).total_seconds()
+    except (OSError, StopIteration, KeyError, ValueError):
+        return None
+
+
+def zones(recs, ar):
+    """One zone per instance connection that got an area info (S2C 0x001d), in order. level: as sent; own_level: the
+    level that applies (sent 0 = the area's WorldAreas.AreaLevel, None if unknown)."""
+    z, login = collections.OrderedDict(), set()
+    for part, seq, t, s2c, cn, mid, b in recs:
+        if cn not in z:
+            z[cn] = {'conn': cn, 'first': t, 'last': t, 'part': part, 'area': None, 'n': 0}
+            if not s2c and mid == 0x0002: login.add(cn)   # a login connection opens with C2S 0x0002
+        e = z[cn]; e['last'] = t; e['n'] += 1
+        if s2c and mid == 0x001d and e['area'] is None and cn not in login:
+            try: a = decoders.area_info(b)
+            except (IndexError, struct.error): continue
+            info = ar.get(a['area_hash'])
+            e.update(inst=a['instance'], area=a['area_hash'], level=a['level'], aname=info[:2] if info else ('?', '?'),
+                     own_level=a['level'] or (info[2] if info else None))
+    return [e for e in z.values() if e['area'] is not None]
+
+
+def create(b):
+    c = decoders.create(b); return c['id'], c['type']
+
+
+def label(K, s2c, mid):
+    e = K.get(f"{'S2C' if s2c else 'C2S'} 0x{mid:04x}"); return (e or {}).get('name', ''), bool((e or {}).get('noise'))
+
+
+def opt(args, key, default=None, conv=float):
+    if key in args: i = args.index(key); v = conv(args[i + 1]); del args[i:i + 2]; return v
+    return default
+
+
+def main(argv):
+    argv = list(argv); configure(argv)
+    if len(argv) < 2: print(__doc__); return 2
+    S, cmd, args = Session(argv[0]), argv[1], argv[2:]
+    K = knowledge()
+    zone = opt(args, '--zone', None, int); conn = opt(args, '--conn', None, int)
+    Z = S.zones()
+    if zone is not None: conn = Z[zone - 1]['conn']
+    sel = [r for r in S.recs if conn is None or r[4] == conn]
+    if cmd == 'zones':
+        print(f"{S.name}: {len(S.files)} part(s), {len(S.recs)} records, video offset {S.off}")
+        for i, e in enumerate(Z, 1):
+            lv = e['level'] if e['level'] else f"{e['own_level'] if e['own_level'] is not None else '?'} (own)"
+            print(f"{i:3} conn {e['conn']:3} part {e['part']} t {e['first']:9.3f}-{e['last']:9.3f} video {S.vt(e['first'])} "
+                  f"area 0x{e['area']:04x} {e['aname'][0]} ({e['aname'][1]}) lvl {lv} msgs {e['n']}")
+    elif cmd == 'ents':
+        flt = args[0] if args else ''; N = names(); live = {}
+        for part, seq, t, s2c, cn, mid, b in sel:
+            if s2c and mid == 0x02cb and len(b) >= 16:
+                eid, typ = create(b); live[(cn, eid)] = [t, None, N.get(typ, f'?{typ:08x}'), seq]
+            elif s2c and mid == 0x02cd and len(b) >= 6:
+                k = (cn, decoders.oid(b))
+                if k in live and live[k][1] is None: live[k][1] = t
+        for (cn, eid), (a, z, n, seq) in sorted(live.items(), key=lambda x: x[1][0]):
+            if flt.lower() in n.lower():
+                print(f"conn {cn:3} {eid:#08x} {a:9.3f} ({S.vt(a)}) -> {'alive' if z is None else f'{z:9.3f} ({z - a:7.3f} s)'} seq {seq} {n}")
+    elif cmd == 'win':
+        a, z = float(args[0]), float(args[1]); allm = '--all' in args; N = names(); nm = {}; folded = collections.Counter()
+        for part, seq, t, s2c, cn, mid, b in sel:
+            if s2c and mid == 0x02cb and len(b) >= 16: eid, typ = create(b); nm[(cn, eid)] = N.get(typ, f'?{typ:08x}')
+            if not a <= t <= z: continue
+            lab, noise = label(K, s2c, mid); d = 'S>C' if s2c else 'C>S'
+            if noise and not allm: folded[(d, mid)] += 1; continue
+            extra = ''
+            if s2c and mid == 0x02cb: extra = nm[(cn, create(b)[0])]
+            elif s2c and mid in (0x02cd, 0x01b5) and len(b) >= 6: extra = nm.get((cn, decoders.oid(b)), '')
+            print(f"{t:9.3f} {S.vt(t)} #{cn} {d} 0x{mid:04x} {len(b):5} {lab[:32]:32} {extra or b[2:34].hex()}")
+        if folded: print('folded noise:', ', '.join(f"{d} 0x{m:04x} x{n}" for (d, m), n in sorted(folded.items())))
+    elif cmd == 'ids':
+        c = collections.Counter((r[3], r[5]) for r in sel)
+        for (s2c, mid), n in sorted(c.items(), key=lambda x: -x[1]):
+            print(f"{'S>C' if s2c else 'C>S'} 0x{mid:04x} {n:8} {label(K, s2c, mid)[0]}")
+    elif cmd == 'find':
+        mid = int(args[0], 16); head = opt(args, '--head', 48, int); dec = '--dec' in args
+        for part, seq, t, s2c, cn, m, b in sel:
+            if m == mid:
+                body = decoders.decode(s2c, b) if dec else None
+                print(f"{t:9.3f} {S.vt(t)} #{cn} {'S>C' if s2c else 'C>S'} seq {seq} len {len(b)} "
+                      f"{json.dumps(body) if body is not None else b[2:2 + head].hex()}")
+    else:
+        print(__doc__); return 2
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

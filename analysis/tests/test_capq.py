@@ -1,0 +1,123 @@
+"""Offline self-tests for capq.py and decoders.py. Synthetic data only: never put bytes from a real capture here.
+
+    python -I tests/test_capq.py
+"""
+import contextlib, io, json, os, sqlite3, struct, sys, tempfile, unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import capq, decoders  # noqa: E402
+
+MONSTER = "Metadata/Monsters/Synthetic/Blob"
+
+
+def msg(mid, body): return struct.pack('>H', mid) + body
+
+
+def area_msg(inst, h, level, league=b"Test"):
+    return msg(0x001d, struct.pack('>IHH', inst, h, len(league)) + league + bytes(8) + bytes([0x40, 0, 0, level, 0, 0])
+               + struct.pack('>H', 0) + struct.pack('>H', 0) + b'\x00' + struct.pack('>H', 0) + b'\x02' + b'\x05\x7f' + b'\x01\x03')
+
+
+def create_msg(eid, typ, x, y):
+    return msg(0x02cb, struct.pack('>IIHI', eid, 1, 0, typ) + struct.pack('>H', 0) + b'\0\0' + struct.pack('<II', x, y))
+
+
+class Decoders(unittest.TestCase):
+    def test_hash(self):
+        self.assertEqual(capq.H("Metadata/Characters/Int/Int"), 0x9c41993e)   # the Witch's object type
+
+    def test_compact_ints(self):
+        self.assertEqual(decoders.cu(b'\x05', 0), (5, 1))
+        self.assertEqual(decoders.cu(b'\x81\x02', 0), (0x102, 2))
+        self.assertEqual(decoders.cu(b'\xf0\x00\x01\x00\x00', 0), (0x10000, 5))
+        self.assertEqual(decoders.ci(b'\x7f', 0), (-1, 1))
+        self.assertEqual(decoders.ci(b'\xbf\xff', 0), (-1, 2))
+        self.assertEqual(decoders.ci(b'\x05', 0), (5, 1))
+
+    def test_area_info(self):
+        a = decoders.area_info(area_msg(7, 0x1234, 0))
+        self.assertEqual((a["instance"], a["area_hash"], a["league"], a["level"]), (7, 0x1234, "Test", 0))
+        self.assertEqual(a["stats"], [(5, -1), (1, 3)])
+
+    def test_objects(self):
+        self.assertEqual(decoders.create(create_msg(9, 0xabc, 300, 400)), {"id": 9, "order": 1, "check": 0, "type": 0xabc, "x": 300, "y": 400})
+        self.assertEqual(decoders.glide(msg(0x01c7, struct.pack('>I', 9) + bytes(6) + struct.pack('>II', 10, 20) + bytes(4) + struct.pack('>f', 0.5)))["y"], 20)
+        self.assertTrue(decoders.object_update(msg(0x02c2, struct.pack('>I', 9) + b'\x70\x00' + bytes(6)))["death"])
+        act = msg(0x01b8, struct.pack('>I', 9) + bytes(8) + struct.pack('>HH', 0x8000 | 12, 0x8000 | 34) + bytes(10))
+        self.assertEqual(decoders.action(act), {"id": 9, "x": 12, "y": 34})
+
+    def test_stash_tabs(self):
+        tab = struct.pack('>II', 1, 2) + struct.pack('>H', 3) + b"Tab" + struct.pack('>H', 1) + b"x" + struct.pack('>HBBH', 0, 0x10, 0, 0xffff) + b'\x01\x02\x03\x07' + b'\x09'
+        t = decoders.stash_tabs(msg(0x013e, b'\x01\x00' + struct.pack('>H', 1) + tab))
+        self.assertEqual((t["tabs"][0]["name"], t["tabs"][0]["type"], t["tabs"][0]["byte"], t["rest"]), ("Tab", 7, 9, 0))
+
+    def test_inventory(self):
+        item = struct.pack('>HI', 6, 0xdead) + struct.pack('<H', 1)
+        d = decoders.inventory_delta(msg(0x00c5, b'\x01' + struct.pack('>III', 5, 6, 1) + struct.pack('>I', 3) + struct.pack('>I', 1) + struct.pack('>I', 4) + b'\x02\x03' + item))
+        self.assertEqual((d["removed"], d["added"][0]["hash"], d["added"][0]["x"], d["rest"]), ([3], 0xdead, 2, 0))
+        f = decoders.inventory_full(msg(0x00c6, b'\x01' + struct.pack('>I', 5) + bytes([0, 0, 12, 5, 0]) + b'\x01' + struct.pack('>I', 4) + b'\x00\x00' + item))
+        self.assertEqual((f["w"], len(f["items"]), f["rest"]), (12, 1, 0))
+
+    def test_ring_and_errors(self):
+        body = b'\x00\x02' + struct.pack('<ii', 100, 200) + b'\x01' + struct.pack('<ffff', 1, 2, 3, 0.5) + struct.pack('<i', 4) + struct.pack('<ff', 1, 0) + b'\x00' + struct.pack('<f', 9)
+        r = decoders.effect(msg(0x02d9, b'\xa4\x00' + body))
+        self.assertEqual((r["index"], r["x"], r["target"], r["max"]), (2, 100, 2.0, 9.0))
+        self.assertIn("error", decoders.decode(True, msg(0x02cb, b'\x00')))
+        self.assertIsNone(decoders.decode(True, msg(0x7fff, b'')))
+
+
+class Session(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(); d = self.tmp.name
+        logs, self.cache = os.path.join(d, "logs"), os.path.join(d, "cache"); os.makedirs(logs)
+        self.dbp = os.path.join(d, "client.db")
+        c = sqlite3.connect(self.dbp)
+        c.execute("create table WorldAreas (Id text, Name text, AreaLevel int, HASH16 int)")
+        c.executemany("insert into WorldAreas values (?,?,?,?)", [("SynthTown", "Synthetic Town", 40, 0x1234), ("SynthMap", "Synthetic Map", 70, 0x5678)])
+        c.execute("create table MonsterVarieties (Id text)"); c.execute("insert into MonsterVarieties values (?)", (MONSTER,))
+        c.commit(); c.close()
+        typ = capq.H(MONSTER + "@5")
+        recs = [(1, 1, "C2S", msg(0x0002, b'\0')),   # a login connection: never a zone
+                (1, 1, "S2C", area_msg(1, 0x5678, 99)),
+                (2, 2, "S2C", area_msg(2, 0x1234, 0)),
+                (2, 1500, "S2C", create_msg(0x10, typ, 1, 2)),
+                (2, 3000, "S2C", msg(0x02c7, b'')),   # frame start: noise
+                (2, 4000, "S2C", msg(0x02cd, struct.pack('>I', 0x10))),
+                (3, 5000, "S2C", area_msg(3, 0x5678, 81))]
+        with open(os.path.join(logs, "capture-20000101-000000.jsonl"), "w", encoding="utf-8") as f:
+            for seq, (conn, t, d_, b) in enumerate(recs[:5]):
+                f.write(json.dumps({"seq": seq, "t": t, "dir": d_, "conn": conn, "len": len(b), "hex": b.hex()}) + "\n")
+        with open(os.path.join(logs, "capture-20000101-000000-part2.jsonl"), "w", encoding="utf-8") as f:
+            for seq, (conn, t, d_, b) in enumerate(recs[5:], 5):
+                f.write(json.dumps({"seq": seq, "t": t, "dir": d_, "conn": conn, "len": len(b), "hex": b.hex()}) + "\n")
+        with open(os.path.join(logs, "capture-20000101-000000.summary.json"), "w", encoding="utf-8") as f:
+            json.dump({"recorder": {"t0": "2000-01-01T00:00:10Z"}, "obs": [{"record_start": "2000-01-01T00:00:08Z"}]}, f)
+        self.args = ["--logs", logs, "--cache", self.cache, "--client-db", self.dbp, "--game-files", os.path.join(d, "none.zip")]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cli(self, *argv):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(capq.main(["20000101-000000", *argv, *self.args]), 0)
+        return out.getvalue()
+
+    def test_zones(self):
+        out = self.run_cli("zones").splitlines()
+        self.assertIn("2 part(s), 7 records, video offset 2.0", out[0])
+        self.assertEqual(len(out), 3)
+        self.assertIn("conn   2 part 1", out[1]); self.assertIn("SynthTown (Synthetic Town) lvl 40 (own)", out[1])
+        self.assertIn("video 00:02.002", out[1])
+        self.assertIn("conn   3 part 2", out[2]); self.assertIn("lvl 81", out[2])
+
+    def test_entities_and_find(self):
+        out = self.run_cli("ents", "blob", "--zone", "1")
+        self.assertIn(MONSTER + "@5", out); self.assertIn("(  2.500 s)", out)
+        out = self.run_cli("find", "02cb", "--dec")
+        self.assertIn('"x": 1, "y": 2', out)
+        self.assertIn("folded noise: S>C 0x02c7 x1", self.run_cli("win", "0", "10"))
+
+
+if __name__ == "__main__":
+    unittest.main()
