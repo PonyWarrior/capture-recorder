@@ -146,7 +146,7 @@ def names():
                 paths |= {f'{i}@{lv}' for (i,) in c.execute('select Id from MonsterVarieties')
                           if isinstance(i, str) and i.isascii() for lv in range(1, 101)}   # H() hashes bytes < 0x100
             except sqlite3.Error as e:   # an export without the table is complete as it is (cached); else retry next time
-                print(f"capq: no monster names ({e})", file=sys.stderr); ok = ok and str(e).startswith('no such table')
+                print(f"capq: no monster names ({e})", file=sys.stderr); ok = ok and str(e).startswith(('no such table', 'no such column'))
         for p in sorted(paths):   # sorted: the same names on every build
             h = H(p); table[h] = f"{table[h]} | {p}" if h in table else p   # a hash collision shows both names
     if ok: write_cache(pk, src, table)   # a failed read (locked file, share down) must not stick in the cache
@@ -163,7 +163,7 @@ def _db_paths(c, rx, paths):
                     if isinstance(v, str) and 'Metadata/' in v: paths.update(rx.findall(v))
         except sqlite3.Error as e:
             print(f"capq: --client-db table {t!r} skipped ({e})", file=sys.stderr)
-            ok = ok and str(e).startswith(('no such module', 'no such table'))   # permanent: cache; else retry
+            ok = ok and str(e).startswith(('no such module', 'no such table', 'no such column'))   # permanent: cache; else retry
     return ok
 
 
@@ -198,8 +198,10 @@ def areas():
     with db() as c:
         try:
             for i, n, lv, h in (c.execute('select Id, Name, AreaLevel, HASH16 from WorldAreas order by Id') if c else ()):
+                if isinstance(h, float) and not (math.isfinite(h) and h.is_integer()): continue   # inf, 4660.9: damaged
                 try: h = int(h)   # an export may store it as text
-                except (TypeError, ValueError): continue
+                except (TypeError, ValueError, OverflowError): continue
+                if not 0 <= h <= 0xffff: continue
                 out[h] = (f"{out[h][0]} | {i}", f"{out[h][1]} | {n}", out[h][2]) if h in out else (i, n, lv)
         except sqlite3.Error as e:
             print(f"capq: no area names ({e})", file=sys.stderr); return {}
@@ -220,9 +222,17 @@ class Session:
         base = os.path.join(self.logs, self.name)
         ext = next((e for e in (ext, '.jsonl') if os.path.exists(base + e)), ext)   # a part's case may differ
         if not os.path.exists(base + ext): raise SystemExit(f"no {base}{ext}")
-        rx = re.compile(re.escape(self.name) + r'-part(\d+)\.jsonl')   # as scrub_capture.session_parts
-        more = dict(sorted((int(m[1]), os.path.join(self.logs, f)) for f in os.listdir(self.logs) if (m := rx.fullmatch(f))))
-        more.pop(1, None)   # part 1 is the .jsonl without a number
+        # as scrub_capture.session_parts, but the name's case as the file system matches it (Windows: CAP.jsonl finds
+        # cap-part2.jsonl) and any case of .jsonl
+        rx = re.compile(re.escape(self.name) + r'-part(\d+)\.(?i:jsonl)', re.I if os.path.normcase('A') == 'a' else 0)
+        more = {}
+        for f in sorted(os.listdir(self.logs), key=lambda f: (len(f), f)):   # -part3 before -part03
+            if not (m := rx.fullmatch(f)): continue
+            k = int(m[1])
+            if k == 1 or k in more:   # part 1 is the .jsonl without a number; -part02 after -part2
+                print(f"capq: {f} skipped (part {k} is {os.path.basename(more.get(k, base + ext))})", file=sys.stderr)
+            else:
+                more[k] = os.path.join(self.logs, f)
         self.parts = [(1, base + ext)] + sorted(more.items())   # (part number as recorded, path)
         self.files = [f for _, f in self.parts]
         gaps = [f"{a + 1}" if b - a == 2 else f"{a + 1}-{b - 1}" for (a, _), (b, _) in zip(self.parts, self.parts[1:]) if b - a > 1]
@@ -235,7 +245,7 @@ class Session:
         self.recs = self._load()
 
     def _load(self):
-        pk, src = os.path.join(CFG['cache'], self.name + '.bin'), inputs(self.files)
+        pk, src = os.path.join(CFG['cache'], 'session-' + self.name + '.bin'), inputs(self.files)   # not names.bin
         out = read_cache(pk, src)
         if out is None:
             out, complete = load(self.parts)

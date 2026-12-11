@@ -99,6 +99,9 @@ class Decoders(unittest.TestCase):
         item = struct.pack('>I', 4) + b'\x02\x03' + b'\xff\xff' + bytes.fromhex('deadbeef') + b'\x00\x00'   # blob past the end
         self.assertIn("error", decoders.decode(True, msg(0x00c5, b'\x01' + struct.pack('>IIII', 5, 6, 0, 1) + item)))
         self.assertIn("error", decoders.decode(True, msg(0x00c6, b'\x01' + struct.pack('>I', 5) + bytes(5) + b'\x01' + item)))
+        short = struct.pack('>I', 4) + b'\x02\x03' + b'\x00\x00' + bytes.fromhex('deadbeef0100')   # len 0: no hash or flags
+        self.assertIn("error", decoders.decode(True, msg(0x00c5, b'\x01' + struct.pack('>IIII', 5, 6, 0, 1) + short)))
+        self.assertIn("error", decoders.decode(True, msg(0x00c6, b'\x01' + struct.pack('>I', 5) + bytes(5) + b'\x01' + short)))
         cut = decoders.area_info(msg(0x001d, struct.pack('>IH', 1, 2) + ws("a") + bytes(8) + bytes([0, 0, 0, 9, 0, 0])
                                      + struct.pack('>HH', 0, 0) + b'\x00' + struct.pack('>H', 5)))   # stats section cut
         self.assertEqual(cut["level"], 9); self.assertNotIn("stats", cut)
@@ -226,13 +229,15 @@ class Session(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             out = self.run_cli("zones")
         self.assertIn("part(s) 2 missing", err.getvalue()); self.assertIn("conn   3 part 3", out)   # its real number
-        for odd in ("-part1", "-part02", "-part99999999999"):   # part1 is the base file; 02 is part 2 as in the summary
+        for odd in ("-part1", "-part02", "-part03", "-part99999999999"):   # part1 is the base file; 02 is part 2 as in the summary
             open(os.path.join(logs, f"capture-20000101-000000{odd}.jsonl"), "w").close()
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertIn("4 part(s), 7 records", self.run_cli("zones"))
         self.assertIn("part(s) 4-99999999998 missing", err.getvalue())
-        for odd in ("-part1", "-part02", "-part99999999999"): os.remove(os.path.join(logs, f"capture-20000101-000000{odd}.jsonl"))
-        os.remove(os.path.join(self.cache, "capture-20000101-000000.bin"))   # else the cached records are used
+        self.assertIn("-part1.jsonl skipped (part 1 is", err.getvalue())
+        self.assertRegex(err.getvalue(), r"-part03\.jsonl skipped \(part 3 is capture-20000101-000000-part3\.jsonl\)")
+        for odd in ("-part1", "-part02", "-part03", "-part99999999999"): os.remove(os.path.join(logs, f"capture-20000101-000000{odd}.jsonl"))
+        os.remove(os.path.join(self.cache, "session-capture-20000101-000000.bin"))   # else the cached records are used
         real = open
         def deny(f, *a, **k):
             if str(f).endswith("-part3.jsonl"): raise PermissionError("locked")
@@ -274,6 +279,11 @@ class Session(unittest.TestCase):
             self.assertEqual(capq.names()[7], "Metadata/A | Metadata/B")   # both names, the same on every build
         self.assertIn("no monster names", err.getvalue())
         self.assertTrue(os.path.exists(os.path.join(self.cache, "names.bin")))   # an export without the table is cached
+        os.remove(os.path.join(self.cache, "names.bin"))   # a table without the Id column: complete as well
+        c = sqlite3.connect(self.dbp); c.execute("create table MonsterVarieties (Name text)"); c.commit(); c.close()
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            capq.names()
+        self.assertIn("no such column", err.getvalue()); self.assertTrue(os.path.exists(os.path.join(self.cache, "names.bin")))
 
     def test_entity_id_reused(self):
         logs = self.args[1]
@@ -348,6 +358,19 @@ class Session(unittest.TestCase):
                 h.write(json.dumps({"seq": seq, "t": seq, "dir": "S2C", "conn": 3, "len": 2, "hex": "02c7"}) + "\n")
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertIn("cap: 2 part(s), 2 records", capq_out(lambda: capq.main([os.path.join(logs, "cap.jsonl"), "zones", *self.args])))
+            if os.path.normcase("A") == "a":   # a file system that ignores case: CAP.jsonl is cap.jsonl, with its parts
+                self.assertIn("2 part(s), 2 records", capq_out(lambda: capq.main([os.path.join(logs, "CAP.jsonl"), "zones", *self.args])))
+        # a session named names.jsonl: its record cache is not the names table (built once, not every run)
+        for s in ("names.jsonl", "names.summary.json"):
+            os.replace(os.path.join(logs, "cap.jsonl" if s.endswith("jsonl") else "capture-20000101-000000.summary.json"), os.path.join(logs, s))
+        builds = []
+        real = capq._db_paths
+        with unittest.mock.patch.object(capq, "_db_paths", lambda *a: builds.append(1) or real(*a)), \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            for _ in range(3):
+                self.assertEqual(capq.main([os.path.join(logs, "names.jsonl"), "ents", *self.args]), 0)
+        self.assertEqual(len(builds), 1)
+        os.replace(os.path.join(logs, "names.summary.json"), os.path.join(logs, "capture-20000101-000000.summary.json"))
         b = msg(0x01c7, struct.pack('>I', 9) + bytes(6) + struct.pack('>II', 10, 20) + bytes(4) + b'\x7f\xc0\x00\x00')
         with open(os.path.join(logs, "capture-20000101-000000-part3.jsonl"), "w", encoding="utf-8") as f:
             f.write(json.dumps({"seq": 7, "t": 6000, "dir": "S2C", "conn": 3, "len": len(b), "hex": b.hex()}) + "\n")
@@ -416,7 +439,8 @@ class Session(unittest.TestCase):
     def test_areas(self):
         c = sqlite3.connect(self.dbp)
         c.executemany("insert into WorldAreas values (?,?,?,?)", [("SynthTwin", "Twin", 50, 0x1234), ("Txt", "Text hash", 9, "4660x"),
-                                                                ("Txt2", "Text hash 2", 9, "17185")])
+                                                                ("Txt2", "Text hash 2", 9, "17185"), ("Inf", "Inf", 1, float("inf")),
+                                                                ("Frac", "Frac", 1, 4660.9), ("Big", "Big", 1, 1 << 20)])
         c.commit(); c.close()
         capq.configure(["--cache", self.cache, "--client-db", self.dbp])
         a = capq.areas()
@@ -443,9 +467,9 @@ class Session(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertIn("1 part(s), 1 records", self.run_cli("zones"))
         self.assertIn("not cached", err.getvalue())   # no .summary.json: maybe still recording, the parts not final
-        self.assertIsNone(capq.read_cache(os.path.join(self.cache, "capture-20000101-000000.bin"),
+        self.assertIsNone(capq.read_cache(os.path.join(self.cache, "session-capture-20000101-000000.bin"),
                                           capq.inputs([os.path.join(other, "capture-20000101-000000.jsonl")])))
-        with open(os.path.join(self.cache, "capture-20000101-000000.bin"), "wb") as f: f.write(b'\x01garbage')
+        with open(os.path.join(self.cache, "session-capture-20000101-000000.bin"), "wb") as f: f.write(b'\x01garbage')
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertIn("1 part(s), 1 records", self.run_cli("zones"))   # a broken cache is rebuilt
         self.args[1] = os.path.join(self.tmp.name, "logs")   # a part added to a cached session is read
@@ -457,7 +481,7 @@ class Session(unittest.TestCase):
             c = sqlite3.connect(self.dbp); c.execute("delete from MonsterVarieties"); c.commit(); c.close()
             os.utime(self.dbp, ns=(0, 0))
             self.assertNotIn(capq.H(MONSTER + "@5"), capq.names())   # a changed input rebuilds the names
-        pk = os.path.join(self.cache, "capture-20000101-000000.bin")
+        pk = os.path.join(self.cache, "session-capture-20000101-000000.bin")
         src = capq.inputs([os.path.join(self.args[1], f"capture-20000101-000000{s}.jsonl") for s in ("", "-part2", "-part3")])
         self.assertIsNotNone(capq.read_cache(pk, src))
         with unittest.mock.patch.object(capq, "CACHE_VERSION", capq.CACHE_VERSION + 1):

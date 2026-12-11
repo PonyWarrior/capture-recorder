@@ -128,7 +128,7 @@ def rotation(b):
 
 def _item(b, o):
     ln = struct.unpack_from('>H', b, o)[0]
-    if o + 2 + ln > len(b): raise ValueError("item blob does not fit")
+    if ln < 6 or o + 2 + ln > len(b): raise ValueError("item blob does not fit")   # < 6: no room for hash and flags
     return {"hash": struct.unpack_from('>I', b, o + 2)[0], "flags": struct.unpack_from('<H', b, o + 6)[0], "len": ln}, o + 2 + ln
 
 
