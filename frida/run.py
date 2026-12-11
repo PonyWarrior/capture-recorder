@@ -42,6 +42,9 @@ def gate(exe):
         raise SystemExit("can't read the client process's exe path, so its build can't be checked: not attaching")
     try:
         return client_version.check(exe) | {"path": scrub_capture.scrub_local(os.path.realpath(exe))}
+    except client_version.BadList as exc:   # exit 4, as client_version.py
+        print(f"{exc}: not attaching", file=sys.stderr)
+        raise SystemExit(4) from None
     except (client_version.NotVerified, OSError) as exc:
         raise SystemExit(str(exc))
 

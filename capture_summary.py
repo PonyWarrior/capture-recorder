@@ -195,7 +195,11 @@ def main():
     ap.add_argument("--exe", help="the client exe that was recorded")
     ap.add_argument("--scrub", type=int, help="scrub_capture.py's exit code, to record")
     args = ap.parse_args()
-    sm, text = write(args.capture, args.exe, args.scrub)
+    try:
+        sm, text = write(args.capture, args.exe, args.scrub)
+    except check_capture.client_version.BadList as exc:   # as check_capture.py: nothing could be checked
+        print(f"{exc}: the capture can't be checked", file=sys.stderr)
+        return 4
     print(text, end="")
     return check_capture.status([(sm["check"], "")])
 

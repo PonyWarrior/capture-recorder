@@ -855,6 +855,23 @@ class ClientVersion(unittest.TestCase):
             code, err = run(self.exe)
             self.assertEqual(code, 4, text)
             self.assertIn("verified-versions.json", err, text)
+        # the recorder and the checkers exit 4 with the reason too, never a traceback
+        import capture_summary
+        import run as run_py
+        cap = Path(self.dir.name) / "capture-b.jsonl"
+        write_jsonl(cap, [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True)])
+        for argv, main in ((["check_capture.py", cap], check_capture.main),
+                           (["capture_summary.py", cap], capture_summary.main)):
+            err = io.StringIO()
+            with unittest.mock.patch.object(sys, "argv", list(map(str, argv))), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                self.assertEqual(main(), 4, argv[0])
+            self.assertIn("verified-versions.json: ", err.getvalue(), argv[0])
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(err):
+            run_py.gate(str(self.exe))
+        self.assertEqual(cm.exception.code, 4)
+        self.assertIn("verified-versions.json: ", err.getvalue())
 
     def test_verified_passes(self):
         build = client_version.check(self.exe, [self.entry])

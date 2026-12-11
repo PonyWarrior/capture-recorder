@@ -128,6 +128,7 @@ function Check($file = $cur) {
     foreach ($l in $out) { Say "  $l" $(if ($l -match '^OK') { 'Green' } elseif ($l -match '^(LEAK|UNVERIFIED)') { 'Red' } else { 'Yellow' }) }
     if ($code -eq 1) { Big 'A SECRET OR A NAME WAS RECORDED: press S, close the game, the files will be deleted' Red }
     elseif ($code -eq 3) { Say '  This capture is not from a verified client build (UNVERIFIED above).' Red }
+    elseif ($code -eq 4) { Say "  Not checked: the recorder's verified-versions.json couldn't be read (above)." Red }
     elseif ($code -eq 0) { Say '  All checks passed.' Green }
     return $code
 }
@@ -256,7 +257,7 @@ if ($sum -match '^Traceback') {   # the summary failed: say so, check the parts 
         if (-not (Test-Path $f)) { continue }
         if ($parts.Count -gt 1) { Say ''; Say "Check of $(PartText $k):" Cyan }
         $c = Check $f
-        if ($c -eq 1 -or ($c -eq 3 -and $code -ne 1) -or ($c -eq 2 -and $code -eq 0)) { $code = $c }
+        if ($c -eq 1 -or ($c -in 3, 4 -and $code -ne 1) -or ($c -eq 2 -and $code -eq 0)) { $code = $c }
     }
 } else {
     foreach ($l in $sum) { Say "  $l" $(if ($l -match 'LEAK|UNVERIFIED|DIFFERS|NOT OK') { 'Red' } elseif ($l -match 'WAIT') { 'Yellow' } else { 'Gray' }) }
@@ -272,6 +273,7 @@ if ($code -eq 1) {
 } else {
     if ($code -eq 3) { Say 'This capture is not from a verified client build (UNVERIFIED above): do not use or share it.' Red }
     if ($code -eq 2) { Say 'Some checks never passed (see WAIT lines): the capture may be incomplete.' Yellow }
+    if ($code -eq 4) { Say "This capture was not checked: the recorder's verified-versions.json couldn't be read (above). Get a fresh copy of the recorder, then run check_capture.py on each part." Red }
     Say ''
     Say "Done: capture $name in $logs" Green
     Say 'Keep these files private; check them before you share anything:' Green

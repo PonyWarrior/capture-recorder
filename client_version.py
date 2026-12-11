@@ -5,7 +5,8 @@
     python client_version.py --find [<exe or folder>] [--running <exe path>]...   # which exe to record (pick())
 
 Exit codes (record.ps1 relies on them): 0 verified (or, with --find, the exe was found), 1 not verified,
-2 the exe or install can't be found or read, 4 verified-versions.json can't be read or is malformed.
+2 the exe or install can't be found or read, 4 verified-versions.json can't be read or is malformed (BadList; run.py
+and check_capture.py exit 4 for it too).
 
 Which install: the exe or install folder the user gives, else the game process running now, else the only install
 found (Steam libraryfolders.vdf + appmanifest, standalone). Several and no way to tell: exit 2, the user picks.
@@ -74,8 +75,22 @@ def identify(exe):
     return dict(out)
 
 
+class BadList(Exception):   # verified-versions.json can't be read or is malformed: the recorder's file, not the exe
+    pass
+
+
 def load(path=None):
-    return json.loads(Path(path or VERIFIED).read_text(encoding="utf-8"))["verified"]
+    """The verified entries, else BadList "verified-versions.json: <why>"."""
+    p = Path(path or VERIFIED)
+    keys = ("game_version", "sha256", "verified")
+    try:
+        entries = json.loads(p.read_text(encoding="utf-8"))["verified"]
+        if not isinstance(entries, list) or not all(isinstance(e, dict) and all(isinstance(e.get(k), str) and e[k]
+                                                                                for k in keys) for e in entries):
+            raise ValueError(f"every entry of \"verified\" needs {', '.join(keys)}")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise BadList(f"{p.name}: {exc}") from None
+    return entries
 
 
 def describe(b):
@@ -238,12 +253,8 @@ def main():
         return 0
     try:
         entries = load()
-        keys = ("game_version", "sha256", "verified")
-        if not isinstance(entries, list) or not all(isinstance(e, dict) and all(isinstance(e.get(k), str) and e[k]
-                                                                                for k in keys) for e in entries):
-            raise ValueError(f"every entry of \"verified\" needs {', '.join(keys)}")
-    except (OSError, ValueError, KeyError, TypeError) as exc:   # the recorder's own file, not the exe
-        print(f"{VERIFIED.name}: {exc}", file=sys.stderr)
+    except BadList as exc:
+        print(exc, file=sys.stderr)
         return 4
     try:
         print(json.dumps(check(exe, entries) | {"path": exe}, indent=1))

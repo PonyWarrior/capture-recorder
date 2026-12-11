@@ -8,7 +8,8 @@ hold, a secret or identifiable information: delete the files, or run scrub_captu
 information) or UNVERIFIED (the header's client build is newer than every build in verified-versions.json and not
 listed, has no link time, or the header can't be read; a capture without a header is from before the version
 check, so from a past build: OK).
-Exit code: 0 all OK, 2 something still missing, 1 a LEAK, 3 UNVERIFIED (and no LEAK).
+Exit code: 0 all OK, 2 something still missing, 1 a LEAK, 3 UNVERIFIED (and no LEAK), 4 verified-versions.json
+can't be read (nothing checked).
 """
 import copy
 import json
@@ -192,7 +193,11 @@ def status(res):
 
 
 def main():
-    res = check_path(sys.argv[1])
+    try:
+        res = check_path(sys.argv[1])
+    except client_version.BadList as exc:
+        print(f"{exc}: the capture can't be checked", file=sys.stderr)
+        return 4
     for st, text in res:
         print(f"{st:4}  {text}")
     return status(res)
