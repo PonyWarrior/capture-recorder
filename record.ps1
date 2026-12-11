@@ -186,11 +186,11 @@ function Marker {
         elseif ($k.Key -eq 'Enter') { if ($echo) { Write-Host '' }; break }
         elseif ($k.Key -eq 'Backspace') {
             if ($typed) {   # an emoji is two UTF-16 units: erase both
-                $cut = if ($typed.Length -ge 2 -and [char]::IsLowSurrogate($typed[-1])) { 2 } else { 1 }
+                $cut = if ($typed.Length -ge 2 -and [char]::IsLowSurrogate($typed[-1]) -and [char]::IsHighSurrogate($typed[-2])) { 2 } else { 1 }
                 $typed = $typed.Substring(0, $typed.Length - $cut); if ($echo) { Write-Host -NoNewline "`b `b" }
             }
         }
-        elseif (-not [char]::IsControl($k.KeyChar) -and $typed.Length -lt 200 -and ($typed.Length -lt 199 -or -not [char]::IsHighSurrogate($k.KeyChar))) { $typed += $k.KeyChar; if ($echo) { Write-Host -NoNewline $k.KeyChar } }
+        elseif (-not [char]::IsControl($k.KeyChar) -and $typed.Length -lt 200 -and ($typed.Length -lt 199 -or -not [char]::IsHighSurrogate($k.KeyChar)) -and (-not [char]::IsLowSurrogate($k.KeyChar) -or ($typed -and [char]::IsHighSurrogate($typed[-1])))) { $typed += $k.KeyChar; if ($echo) { Write-Host -NoNewline $k.KeyChar } }
     }
     # keys still waiting after Enter (a pasted second line, typing on) are not commands: drop them, Ctrl+C still stops
     $ignored = 0; $stop = $false
