@@ -271,11 +271,93 @@ class Session(unittest.TestCase):
         self.assertEqual(len(out), 3); self.assertIn("(  2.500 s)", out[0])
         self.assertIn("6.000", out[1]); self.assertIn("alive", out[1]); self.assertIn("7.000", out[2])
 
+    def test_zone_visits(self):   # two area messages on one connection: two zones, numbered as the session summary
+        logs = self.args[1]
+        recs = [(9, "C2S", msg(0x000f, b'')), (10, "S2C", area_msg(5, 0x1234, 0)), (11, "S2C", create_msg(0x10, 1, 0, 0)),
+                (12, "C2S", msg(0x000f, b'')), (13, "S2C", area_msg(6, 0x5678, 81)), (14, "S2C", create_msg(0x10, 2, 0, 0)),
+                (15, "S2C", area_msg(7, 0x5678, 81)[:-15])]   # cut before the level: still a zone, level unknown
+        with open(os.path.join(logs, "capture-20000101-000000-part3.jsonl"), "w", encoding="utf-8") as f:
+            for seq, (t, d_, b) in enumerate(recs, 7):
+                f.write(json.dumps({"seq": seq, "t": t * 1000, "dir": d_, "conn": 5, "len": len(b), "hex": b.hex(),
+                                    **({"kept": 2} if d_ == "C2S" else {})}) + "\n")
+        out = self.run_cli("zones").splitlines()[1:]
+        self.assertEqual([("conn   5" in x, x.split(" area ")[1][:6]) for x in out],
+                         [(False, "0x1234"), (False, "0x5678"), (True, "0x1234"), (True, "0x5678"), (True, "0x5678")])
+        self.assertIn("lvl ? msgs 1", out[4])
+        out = self.run_cli("ents", "--zone", "3").splitlines()
+        self.assertEqual(len(out), 1); self.assertIn("(  1.000 s) zone end", out[0])
+        self.assertEqual(len(self.run_cli("ids", "--zone", "4").splitlines()), 2)   # its 0x001d and create only
+        up = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        sys.path[:0] = [up, os.path.join(up, "capture-recorder")]
+        import capture_summary
+        with contextlib.redirect_stdout(io.StringIO()):
+            sm = capture_summary.summarize(os.path.join(logs, "capture-20000101-000000.jsonl"))
+        # conn 1: this fixture's login record lacks the recorder's framing fields, which the summary's login test reads
+        self.assertEqual([(z["conn"], z.get("area_hash")) for z in sm["zones"] if z["conn"] != 1],
+                         [(2, "0x1234"), (3, "0x5678"), (5, "0x1234"), (5, "0x5678"), (5, "0x5678")])
+
+    def test_odd_inputs(self):
+        logs = self.args[1]
+        with contextlib.redirect_stdout(io.StringIO()):
+            for argv in (["find", "-1"], ["find", "1ffff"], ["win", "10", "0"]):   # checked before the session loads
+                self.assertEqual(capq.main(["no-such-session", *argv, *self.args]), 2)
+        with contextlib.redirect_stderr(io.StringIO()) as err:   # a later part's path: the whole session
+            self.assertIn("2 part(s), 7 records", self.run_cli("zones"))
+            capq.main([os.path.join(logs, "capture-20000101-000000-part2.JSONL"), "zones", *self.args])
+        self.assertIn("is a part of capture-20000101-000000", err.getvalue())
+        b = msg(0x01c7, struct.pack('>I', 9) + bytes(6) + struct.pack('>II', 10, 20) + bytes(4) + b'\x7f\xc0\x00\x00')
+        with open(os.path.join(logs, "capture-20000101-000000-part3.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"seq": 7, "t": 6000, "dir": "S2C", "conn": 3, "len": len(b), "hex": b.hex()}) + "\n")
+        out = self.run_cli("find", "01c7", "--dec")
+        self.assertIn('"nan"', out); json.loads(out.split(" len 28 ")[1])   # JSON without NaN
+        with unittest.mock.patch.object(capq, "read_json", return_value={"_about": "", "S2C 0x02c7": "frame", "S2C 0x02cb": {"name": "create"}}), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIn("create", self.run_cli("ids"))
+        self.assertIn("S2C 0x02c7 not an object", err.getvalue())
+        local = os.path.join(self.tmp.name, "capq.local.json"); capq.LOCAL = local
+        with open(local, "w", encoding="utf-8-sig") as f: f.write('{"cache": "c2"}')   # PowerShell 5 writes a BOM
+        capq.configure([]); self.assertEqual(capq.CFG["cache"], os.path.normpath(os.path.join(capq.HERE, "c2")))
+
+    def test_names_damaged_sources(self):
+        c = sqlite3.connect(self.dbp)   # a table that can't be read (say, a virtual table's module is missing), then T
+        c.execute("create table A (p text)"); c.execute("create table T (p text)")
+        c.execute("insert into T values ('Metadata/T/Thing')"); c.commit(); c.close()
+
+        class OneBadTable:
+            def __init__(s): s.c = sqlite3.connect(self.dbp)
+            def close(s): s.c.close()
+            def execute(s, q, *a):
+                if q == 'select * from "A"': raise sqlite3.OperationalError("no such module: x")
+                return s.c.execute(q, *a)
+        capq.configure(["--cache", self.cache, "--client-db", self.dbp])
+        with unittest.mock.patch.object(capq, "db", lambda: contextlib.closing(OneBadTable())), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            n = capq.names()
+        self.assertIn("table 'A' skipped", err.getvalue())
+        self.assertIn(capq.H("Metadata/T/Thing"), n); self.assertIn(capq.H(MONSTER + "@5"), n)
+        zp = os.path.join(self.tmp.name, "game.zip")
+        with zipfile.ZipFile(zp, "w") as z: z.writestr("A.OT", "Metadata/Zip/Upper")
+        with open(zp, "rb") as f: data = bytearray(f.read())
+        capq.configure(["--cache", self.cache, "--game-files", zp])
+        self.assertEqual(capq.names().get(capq.H("Metadata/Zip/Upper")), "Metadata/Zip/Upper")   # upper-case extension
+        for i in (7, data.find(b"PK\x01\x02") + 9):   # flag 0x800 (UTF-8 name) in both headers, then a bad name
+            data[i] |= 0x08
+        data = bytes(data).replace(b"A.OT", b"\x90.OT")
+        with open(zp, "wb") as f: f.write(data)
+        os.remove(os.path.join(self.cache, "names.bin"))
+        capq.configure(["--cache", self.cache, "--game-files", zp])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(capq.names(), {})
+        self.assertIn("no names from --game-files", err.getvalue())
+
     def test_cache_tmp_removed(self):
         with unittest.mock.patch.object(capq.marshal, "dump", side_effect=ValueError("unmarshallable")), \
                 contextlib.suppress(ValueError):
             capq.write_cache(os.path.join(self.tmp.name, "x.bin"), (), [object()])
         self.assertEqual([f for f in os.listdir(self.tmp.name) if f.endswith(".tmp")], [])
+        old = os.path.join(self.tmp.name, "y.bin.123.tmp"); open(old, "w").close(); os.utime(old, (0, 0))   # a killed capq's
+        capq.write_cache(os.path.join(self.tmp.name, "x.bin"), (), [1])
+        self.assertFalse(os.path.exists(old))
 
     def test_cache(self):
         self.assertIn("7 records", self.run_cli("zones"))

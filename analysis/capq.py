@@ -5,20 +5,23 @@
     python -I capq.py <session> win <t_from> <t_to> [--all]             window dump, noise ids folded into counts
     python -I capq.py <session> ids [--zone N]                          message counts per id with known names
     python -I capq.py <session> find <hexid> [--head 48] [--dec]        every message of one id (--dec: decoded fields)
-  every command also takes --zone N (Nth zone of `zones`) or --conn N, and the path options below.
+  every command also takes --zone N (Nth zone of `zones`: its connection from its area info to the next one or the
+  next C2S 0x000f) or --conn N, and the path options below.
 <session>: capture-YYYYMMDD-HHMMSS, YYYYMMDD-HHMMSS, or a path to its first .jsonl. t is seconds since the recorder's
-t0 (as capture_decode.py); "video" is the OBS recording time (from the session's .summary.json, as its zone index).
+t0 (as capture_decode.py); zones are numbered as the session summary's zone index; "video" is the OBS recording time
+(from the session's .summary.json).
 
 Paths (options, else capq.local.json next to this file, paths in it relative to this folder, else the defaults):
   --logs DIR        the recorder's logs folder (default ../logs)
-  --cache DIR       parsed-session and name caches; never commit it, delete it to free space (default ./cache)
+  --cache DIR       parsed-session and name caches; private (never commit or share it), delete it to free space
+                    (default ./cache)
   --client-db FILE  optional SQLite export of the game's data tables (WorldAreas, MonsterVarieties ...): area names and
                     levels, entity names. Without it areas and entities show as hashes.
   --game-files ZIP  optional zip of the game's .ot/.ao/... files: more entity names.
   capq.local.json uses the same names with underscores, e.g. {"logs": "../logs", "client_db": "../data/client.db"}.
 Message meanings: messages-3.30.json (shared, hand-kept; add what you learn). Byte decoders: decoders.py.
 """
-import collections, contextlib, datetime, json, marshal, math, os, pathlib, re, sqlite3, struct, sys, zipfile, zlib
+import collections, contextlib, datetime, glob, json, marshal, math, os, pathlib, re, sqlite3, struct, sys, time, zipfile, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL = os.path.join(HERE, "capq.local.json")   # optional per-machine defaults (git-ignored)
@@ -31,7 +34,7 @@ CACHE_VERSION = 3   # raise when the cached shapes change (record tuple, names r
 
 
 def read_json(p):
-    with open(p, encoding='utf-8') as f: return json.load(f)
+    with open(p, encoding='utf-8-sig') as f: return json.load(f)   # -sig: PowerShell 5 writes a BOM
 
 
 def inputs(paths):
@@ -46,7 +49,7 @@ def inputs(paths):
 
 def read_cache(p, built_from):
     """The cached value if it was built from these inputs, else None (missing, stale, foreign or truncated: rebuild).
-    marshal: plain data only, loading it runs no code."""
+    marshal: we write plain data only, but marshal is not safe against a crafted file: keep the cache folder private."""
     try:
         with open(p, 'rb') as f: src, v = marshal.load(f)
         return v if src == (CACHE_VERSION, built_from) else None
@@ -60,6 +63,9 @@ def write_cache(p, built_from, v):
     tmp = f"{p}.{os.getpid()}.tmp"
     try:
         os.makedirs(os.path.dirname(p), exist_ok=True)
+        for old in glob.glob(os.path.join(glob.escape(os.path.dirname(p)), '*.tmp')):   # left by a killed capq
+            with contextlib.suppress(OSError):
+                if time.time() - os.path.getmtime(old) > 86400: os.remove(old)
         with open(tmp, 'wb') as f: marshal.dump(((CACHE_VERSION, built_from), v), f)
         os.replace(tmp, p)
     except OSError as e:
@@ -126,11 +132,12 @@ def names():
     with db() as c:
         if CFG['client_db'] and not c: ok = False   # set but did not open (locked, share down)
         if c:
-            try: _db_paths(c, rx, paths)
+            try: ok = _db_paths(c, rx, paths)
             except sqlite3.Error as e:   # connect is lazy: a non-database file only fails here
                 print(f"capq: no names from --client-db ({e})", file=sys.stderr); c, ok = None, False
         try: _zip_paths(rx, paths)
-        except (OSError, EOFError, zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError) as e:   # Runtime: encrypted, NotImplemented: compression
+        except (OSError, EOFError, ValueError, zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError) as e:
+            # ValueError: a damaged UTF-8 entry name; RuntimeError: encrypted; NotImplementedError: compression
             print(f"capq: no names from --game-files ({e})", file=sys.stderr); ok = False
         paths |= {p.rsplit('.', 1)[0] for p in paths if p.endswith(('.ot', '.ao', '.otc', '.aoc'))}
         if c:
@@ -145,25 +152,34 @@ def names():
 
 
 def _db_paths(c, rx, paths):
+    """Metadata paths in every table; False if a table could not be read (skipped, the rest still used, not cached)."""
+    ok = True
     for (t,) in c.execute("select name from sqlite_master where type='table'").fetchall():
-        for row in c.execute('select * from "{}"'.format(t.replace('"', '""'))):
-            for v in row:
-                if isinstance(v, str) and 'Metadata/' in v: paths.update(rx.findall(v))
+        try:
+            for row in c.execute('select * from "{}"'.format(t.replace('"', '""'))):
+                for v in row:
+                    if isinstance(v, str) and 'Metadata/' in v: paths.update(rx.findall(v))
+        except sqlite3.Error as e:
+            print(f"capq: --client-db table {t!r} skipped ({e})", file=sys.stderr); ok = False
+    return ok
 
 
 def _zip_paths(rx, paths):
     if not CFG['game_files']: return
     with zipfile.ZipFile(CFG['game_files']) as z:
         for n in z.namelist():
-            if n.endswith(('.ot', '.otc', '.ao', '.aoc', '.et', '.tgr', '.arm')):
+            if n.lower().endswith(('.ot', '.otc', '.ao', '.aoc', '.et', '.tgr', '.arm')):
                 raw = z.read(n); s = raw.decode('utf-16-le' if raw[:2] == b'\xff\xfe' else 'utf-8', 'ignore')
                 paths.update(rx.findall(s))
                 paths.update(p for p in re.findall(r'"([A-Za-z0-9_/]+)"', s) if p.count('/') >= 2)
 
 
 def knowledge():
+    """messages-3.30.json: "S2C 0xNNNN" -> {name, noise, ...}; entries that are not objects are skipped."""
     k = read_json(os.path.join(HERE, "messages-3.30.json")); k.pop('_about', None)
-    return k
+    bad = [x for x, v in k.items() if not isinstance(v, dict)]
+    if bad: print(f"capq: messages-3.30.json: {', '.join(bad[:5])} not an object, skipped", file=sys.stderr)
+    return {x: v for x, v in k.items() if isinstance(v, dict)}
 
 
 def areas():
@@ -177,8 +193,10 @@ def areas():
 
 class Session:
     def __init__(self, name):
-        if name.endswith('.jsonl'):
+        if name.lower().endswith('.jsonl'):
             self.logs, name = os.path.dirname(os.path.abspath(name)), os.path.basename(name)[:-6]
+            if m := re.fullmatch(r'(.+)-part[0-9]+', name):   # a later part's file: load its whole session
+                print(f"capq: {name} is a part of {m[1]}: loading the whole session", file=sys.stderr); name = m[1]
         else:
             if re.search(r"[/\\]|\.\.", name): raise SystemExit(f"session {name!r}: a name, or a path to its .jsonl")
             self.logs = CFG['logs']
@@ -248,22 +266,45 @@ def video_offset(base):
         return None
 
 
+def area_of(b):
+    """decoders.area_info, else only instance and area hash when the rest does not decode (level None)."""
+    try: return decoders.area_info(b)
+    except (IndexError, ValueError, struct.error):
+        return dict(zip(('instance', 'area_hash'), struct.unpack_from('>IH', b, 2)), level=None) if len(b) >= 8 else None
+
+
 def zones(recs, ar):
-    """One zone per instance connection that got an area info (S2C 0x001d), in order. level: as sent; own_level: the
-    level that applies (sent 0 = the area's WorldAreas.AreaLevel, None if unknown)."""
-    z, login = collections.OrderedDict(), set()
+    """One zone per area info (S2C 0x001d) on an instance connection, as capture_summary's zone index: it runs to that
+    connection's next C2S 0x000f or 0x001d; sorted by start time. from/to: (part, seq) of its first and last record.
+    level: as sent (None if cut off); own_level: the level that applies (sent 0 = WorldAreas.AreaLevel)."""
+    out, cur, seen, login = [], {}, set(), set()
     for part, seq, t, s2c, cn, mid, b in recs:
-        if cn not in z:
-            z[cn] = {'conn': cn, 'first': t, 'last': t, 'part': part, 'area': None, 'n': 0}
+        if cn not in seen:
+            seen.add(cn)
             if not s2c and mid == 0x0002: login.add(cn)   # a login connection opens with C2S 0x0002
-        e = z[cn]; e['last'] = t; e['n'] += 1
-        if s2c and mid == 0x001d and e['area'] is None and cn not in login:
-            try: a = decoders.area_info(b)
-            except (IndexError, ValueError, struct.error): continue
-            info = ar.get(a['area_hash'])
-            e.update(inst=a['instance'], area=a['area_hash'], level=a['level'], aname=info[:2] if info else ('?', '?'),
-                     own_level=a['level'] or (info[2] if info else None))
-    return [e for e in z.values() if e['area'] is not None]
+        if cn in login: continue
+        if (s2c and mid == 0x001d) or (not s2c and mid == 0x000f):
+            if cn in cur: cur[cn]['end'] = t   # the time this zone ended (for ents)
+        if s2c and mid == 0x001d:
+            a = area_of(b) or {'instance': None, 'area_hash': None, 'level': None}
+            info = ar.get(a['area_hash']); lv = a['level']
+            cur[cn] = {'conn': cn, 'first': t, 'part': part, 'from': (part, seq), 'n': 0, 'inst': a['instance'],
+                       'area': a['area_hash'], 'level': lv, 'aname': info[:2] if info else ('?', '?'),
+                       'own_level': (info[2] if info else None) if lv == 0 else lv}
+            out.append(cur[cn])
+        elif not s2c and mid == 0x000f:   # a new instance opener: no zone until its 0x001d
+            cur.pop(cn, None)
+        if e := cur.get(cn):
+            e.update(last=t, to=(part, seq)); e['n'] += 1
+    return sorted(out, key=lambda e: e['first'])
+
+
+def finite(v):
+    """JSON has no NaN or Infinity (f32 fields can hold them): those become strings."""
+    if isinstance(v, float) and not math.isfinite(v): return str(v)
+    if isinstance(v, dict): return {k: finite(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)): return [finite(x) for x in v]
+    return v
 
 
 def create(b):
@@ -301,39 +342,53 @@ def main(argv):
     if zone is not None and conn is not None: raise SystemExit("--zone or --conn, not both")
     if len(argv) < 2 or argv[1] not in USAGE or not USAGE[argv[1]][0] <= len(argv) - 2 <= USAGE[argv[1]][1]:
         print(__doc__); return 2
-    S, cmd, args = Session(argv[0]), argv[1], argv[2:]
-    try:
+    cmd, args = argv[1], argv[2:]
+    try:   # before the (maybe long) load
         if cmd == 'win':
             a, z = float(args[0]), float(args[1])
-            if not (math.isfinite(a) and math.isfinite(z)): raise ValueError
-        if cmd == 'find': mid = int(args[0], 16)
+            if not (math.isfinite(a) and math.isfinite(z) and a <= z): raise ValueError
+        if cmd == 'find':
+            mid = int(args[0], 16)
+            if not 0 <= mid <= 0xffff: raise ValueError
     except ValueError:
         print(__doc__); return 2
+    S = Session(argv[0])
     K = knowledge()
     Z = S.zones()
     if zone is not None:
         if not 1 <= zone <= len(Z): raise SystemExit(f"--zone: 1..{len(Z)}")
-        conn = Z[zone - 1]['conn']
-    sel = [r for r in S.recs if conn is None or r[4] == conn]
+        e = Z[zone - 1]
+        sel = [r for r in S.recs if r[4] == e['conn'] and e['from'] <= r[:2] <= e['to']]
+    else:
+        sel = [r for r in S.recs if conn is None or r[4] == conn]
     if cmd == 'zones':
         print(f"{S.name}: {len(S.files)} part(s), {len(S.recs)} records, video offset {S.off}")
         for i, e in enumerate(Z, 1):
-            lv = e['level'] if e['level'] else f"{e['own_level'] if e['own_level'] is not None else '?'} (own)"
+            lv = e['level'] if e['level'] else '?' if e['level'] is None else \
+                f"{e['own_level'] if e['own_level'] is not None else '?'} (own)"
+            area = f"0x{e['area']:04x}" if e['area'] is not None else '?'
             print(f"{i:3} conn {e['conn']:3} part {e['part']} t {e['first']:9.3f}-{e['last']:9.3f} video {S.vt(e['first'])} "
-                  f"area 0x{e['area']:04x} {e['aname'][0]} ({e['aname'][1]}) lvl {lv} msgs {e['n']}")
+                  f"area {area} {e['aname'][0]} ({e['aname'][1]}) lvl {lv} msgs {e['n']}")
     elif cmd == 'ents':
         flt = args[0] if args else ''; N = names(); live, done = {}, []
         for part, seq, t, s2c, cn, mid, b in sel:
+            if (s2c and mid == 0x001d) or (not s2c and mid == 0x000f):   # the zone ends: so does what is still in it
+                for k in [k for k in live if k[0] == cn]:
+                    v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], t, v[2], v[3], True]))
             if s2c and mid == 0x02cb and len(b) >= 16:
                 eid, typ = create(b)
                 if (cn, eid) in live: done.append(((cn, eid), live[(cn, eid)]))   # id reused: keep the earlier lifetime
-                live[(cn, eid)] = [t, None, N.get(typ, f'?{typ:08x}'), seq]
+                live[(cn, eid)] = [t, None, N.get(typ, f'?{typ:08x}'), seq, False]
             elif s2c and mid == 0x02cd and len(b) >= 6:
                 k = (cn, decoders.oid(b))
                 if k in live and live[k][1] is None: live[k][1] = t
-        for (cn, eid), (a, z, n, seq) in sorted(done + list(live.items()), key=lambda x: (x[1][0], x[1][3])):
+        if zone is not None and 'end' in e:   # --zone: what is left when the zone ends ends with it
+            for k in list(live):
+                v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], e['end'], v[2], v[3], True]))
+        for (cn, eid), (a, z, n, seq, end) in sorted(done + list(live.items()), key=lambda x: (x[1][0], x[1][3])):
             if flt.lower() in n.lower():
-                print(f"conn {cn:3} {eid:#08x} {a:9.3f} ({S.vt(a)}) -> {'alive' if z is None else f'{z:9.3f} ({z - a:7.3f} s)'} seq {seq} {n}")
+                to = 'alive' if z is None else f"{z:9.3f} ({z - a:7.3f} s){' zone end' if end else ''}"
+                print(f"conn {cn:3} {eid:#08x} {a:9.3f} ({S.vt(a)}) -> {to} seq {seq} {n}")
     elif cmd == 'win':
         N = names(); nm = {}; folded = collections.Counter()
         for part, seq, t, s2c, cn, mid, b in sel:
@@ -355,7 +410,7 @@ def main(argv):
             if m == mid:
                 body = decoders.decode(s2c, b) if dec else None
                 print(f"{t:9.3f} {S.vt(t)} #{cn} {'S>C' if s2c else 'C>S'} seq {seq} len {len(b)} "
-                      f"{json.dumps(body) if body is not None else b[2:2 + head].hex()}")
+                      f"{json.dumps(finite(body)) if body is not None else b[2:2 + head].hex()}")
     return 0
 
 
