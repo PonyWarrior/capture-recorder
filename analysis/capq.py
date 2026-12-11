@@ -7,11 +7,11 @@
     python -I capq.py <session> find <hexid> [--head 48] [--dec]        every message of one id (--dec: decoded fields)
   every command also takes --zone N (Nth zone of `zones`) or --conn N, and the path options below.
 <session>: capture-YYYYMMDD-HHMMSS, YYYYMMDD-HHMMSS, or a path to its first .jsonl. t is seconds since the recorder's
-t0 (as capture_decode.py); "video" is the OBS recording time (from <session>.obs.txt and .summary.json).
+t0 (as capture_decode.py); "video" is the OBS recording time (from the session's .summary.json, as its zone index).
 
 Paths (options, else capq.local.json next to this file, paths in it relative to this folder, else the defaults):
   --logs DIR        the recorder's logs folder (default ../logs)
-  --cache DIR       parsed-session and name caches; never commit it (default ./cache)
+  --cache DIR       parsed-session and name caches; never commit it, delete it to free space (default ./cache)
   --client-db FILE  optional SQLite export of the game's data tables (WorldAreas, MonsterVarieties ...): area names and
                     levels, entity names. Without it areas and entities show as hashes.
   --game-files ZIP  optional zip of the game's .ot/.ao/... files: more entity names.
@@ -27,7 +27,7 @@ import decoders  # noqa: E402
 
 DEFAULTS = {"logs": os.path.join(HERE, "..", "logs"), "cache": os.path.join(HERE, "cache"), "client_db": None, "game_files": None}
 CFG = dict(DEFAULTS)
-CACHE_VERSION = 2   # raise when the cached shapes change (record tuple, names rules): old caches are then rebuilt
+CACHE_VERSION = 3   # raise when the cached shapes change (record tuple, names rules): old caches are then rebuilt
 
 
 def read_json(p):
@@ -35,8 +35,13 @@ def read_json(p):
 
 
 def inputs(paths):
-    """What a cache was built from: (path, size, mtime) of each input file."""
-    return [(os.path.abspath(p), os.path.getsize(p), os.stat(p).st_mtime_ns) for p in paths if p]
+    """What a cache was built from: (path, size, mtime) of each input file ((path, -1, -1) if it can't be read)."""
+    out = []
+    for p in paths:
+        if not p: continue
+        try: st = os.stat(p); out.append((os.path.abspath(p), st.st_size, st.st_mtime_ns))
+        except OSError: out.append((os.path.abspath(p), -1, -1))
+    return out
 
 
 def read_cache(p, built_from):
@@ -59,7 +64,8 @@ def write_cache(p, built_from, v):
         os.replace(tmp, p)
     except OSError as e:
         print(f"capq: cache not written ({e})", file=sys.stderr)
-        with contextlib.suppress(OSError): os.remove(tmp)
+    finally:
+        with contextlib.suppress(OSError): os.remove(tmp)   # gone after a replace; left by any failure before it
 
 
 def configure(args):
@@ -127,13 +133,13 @@ def names():
         except (OSError, EOFError, zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError) as e:   # Runtime: encrypted, NotImplemented: compression
             print(f"capq: no names from --game-files ({e})", file=sys.stderr); ok = False
         paths |= {p.rsplit('.', 1)[0] for p in paths if p.endswith(('.ot', '.ao', '.otc', '.aoc'))}
-        for p in paths: table.setdefault(H(p), p)
         if c:
-            try:
-                for (i,) in c.execute('select Id from MonsterVarieties'):   # monsters are created as "<variety>@<level>"
-                    for lv in range(1, 101): table.setdefault(H(f'{i}@{lv}'), f'{i}@{lv}')
-            except sqlite3.Error as e:
-                print(f"capq: no monster names ({e})", file=sys.stderr); ok = False
+            try:   # monsters are created as "<variety>@<level>"
+                paths |= {f'{i}@{lv}' for (i,) in c.execute('select Id from MonsterVarieties') for lv in range(1, 101)}
+            except sqlite3.Error as e:   # an export without the table is complete as it is (cached); else retry next time
+                print(f"capq: no monster names ({e})", file=sys.stderr); ok = ok and str(e).startswith('no such table')
+        for p in sorted(paths):   # sorted: the same names on every build
+            h = H(p); table[h] = f"{table[h]} | {p}" if h in table else p   # a hash collision shows both names
     if ok: write_cache(pk, src, table)   # a failed read (locked file, share down) must not stick in the cache
     return table
 
@@ -179,12 +185,13 @@ class Session:
         self.name = name if name.startswith('capture-') else 'capture-' + name
         base = os.path.join(self.logs, self.name)
         if not os.path.exists(base + '.jsonl'): raise SystemExit(f"no {base}.jsonl")
-        rx = re.compile(re.escape(self.name) + r'-part(\d+)\.jsonl')
-        more = sorted((int(m[1]), os.path.join(self.logs, f)) for f in os.listdir(self.logs) if (m := rx.fullmatch(f)))
-        self.parts = [(1, base + '.jsonl')] + more   # (part number as recorded, path)
+        rx = re.compile(re.escape(self.name) + r'-part([1-9][0-9]*)\.jsonl')   # 2, 3 ... as the recorder names them
+        more = dict(sorted((int(m[1]), os.path.join(self.logs, f)) for f in os.listdir(self.logs) if (m := rx.fullmatch(f))))
+        more.pop(1, None)   # part 1 is the .jsonl without a number
+        self.parts = [(1, base + '.jsonl')] + sorted(more.items())   # (part number as recorded, path)
         self.files = [f for _, f in self.parts]
-        missing = sorted(set(range(1, self.parts[-1][0] + 1)) - {k for k, _ in self.parts})
-        if missing: print(f"capq: {self.name}: part(s) {', '.join(map(str, missing))} missing", file=sys.stderr)
+        gaps = [f"{a + 1}" if b - a == 2 else f"{a + 1}-{b - 1}" for (a, _), (b, _) in zip(self.parts, self.parts[1:]) if b - a > 1]
+        if gaps: print(f"capq: {self.name}: part(s) {', '.join(gaps[:10])}{' ...' if len(gaps) > 10 else ''} missing", file=sys.stderr)
         self.off = video_offset(base)
         self.recs = self._load()
 
@@ -192,7 +199,8 @@ class Session:
         pk, src = os.path.join(CFG['cache'], self.name + '.bin'), inputs(self.files)
         out = read_cache(pk, src)
         if out is None:
-            out = load(self.parts); write_cache(pk, src, out)
+            out, complete = load(self.parts)
+            if complete: write_cache(pk, src, out)   # not with a part missing: it may be back next time
         return out
 
     def vt(self, t):
@@ -204,28 +212,36 @@ class Session:
 
 
 def load(parts):
-    """Records of all (part number, path) as (part, seq, t s, s2c, conn, id, bytes); lines without bytes (headers) are
-    skipped, unreadable ones counted."""
-    out, bad = [], 0
+    """(records, complete): records of all (part number, path) as (part, seq, t s, s2c, conn, id, bytes); lines without
+    bytes (headers) are skipped, unreadable ones counted; complete is False if a part could not be opened."""
+    out, bad, complete = [], 0, True
     for part, f in parts:
-        with open(f, encoding='utf-8', errors='replace') as lines:
-            for line in lines:
-                try:   # e.g. the last line, cut off when the recorder died, or one damaged record
-                    r = json.loads(line)
-                    if not isinstance(r, dict): raise TypeError
-                    if 'hex' not in r: continue
-                    b = bytes.fromhex(r['hex'])
-                    out.append((part, r['seq'], r['t'] / 1000, r['dir'] == 'S2C', r['conn'], int.from_bytes(b[:2], 'big') if len(b) >= 2 else -1, b))
-                except (ValueError, KeyError, TypeError): bad += 1
+        try:
+            with open(f, encoding='utf-8', errors='replace') as lines:
+                for line in lines:
+                    try:   # e.g. the last line, cut off when the recorder died, or one damaged record
+                        r = json.loads(line)
+                        if not isinstance(r, dict): raise TypeError
+                        if 'hex' not in r: continue
+                        b = bytes.fromhex(r['hex'])
+                        seq, t, cn, d = r['seq'], r['t'], r['conn'], r['dir']
+                        if not (type(seq) is int and type(cn) is int and type(t) in (int, float) and d in ('S2C', 'C2S')
+                                and abs(t) < 1e15 and math.isfinite(t)):   # not bool, null, NaN or a huge number
+                            raise TypeError
+                        out.append((part, seq, t / 1000, d == 'S2C', cn, int.from_bytes(b[:2], 'big') if len(b) >= 2 else -1, b))
+                    except (ValueError, KeyError, TypeError, OverflowError, RecursionError): bad += 1
+        except OSError as e:
+            print(f"capq: part {part} unreadable, skipped ({e})", file=sys.stderr); complete = False
     if bad: print(f"capq: {bad} unreadable line(s) skipped", file=sys.stderr)
-    return out
+    return out, complete
 
 
 def video_offset(base):
-    """video time = t + offset, offset = recorder t0 - OBS record start. None without OBS sync."""
+    """video time = t + offset, offset = recorder t0 - OBS record start (as capture_summary.video_time). None without
+    OBS sync."""
     try:
         sm = read_json(base + '.summary.json')
-        rs = next(o['record_start'] for o in sm.get('obs', []) if o.get('record_start'))
+        rs = next(o['record_start'] for o in sm.get('obs', []) if o.get('obs') == 'start' and o.get('record_start'))
         p = lambda s: datetime.datetime.fromisoformat(s.replace('Z', '+00:00'))
         return (p(sm['recorder']['t0']) - p(rs)).total_seconds()
     except (OSError, StopIteration, KeyError, ValueError, AttributeError, TypeError):
@@ -282,6 +298,7 @@ def main(argv):
     zone = opt(argv, '--zone', None, int); conn = opt(argv, '--conn', None, int)
     head = opt(argv, '--head', 48, int); dec = flag(argv, '--dec'); allm = flag(argv, '--all')
     if head < 0: raise SystemExit("--head: 0 or more")
+    if zone is not None and conn is not None: raise SystemExit("--zone or --conn, not both")
     if len(argv) < 2 or argv[1] not in USAGE or not USAGE[argv[1]][0] <= len(argv) - 2 <= USAGE[argv[1]][1]:
         print(__doc__); return 2
     S, cmd, args = Session(argv[0]), argv[1], argv[2:]
@@ -305,14 +322,16 @@ def main(argv):
             print(f"{i:3} conn {e['conn']:3} part {e['part']} t {e['first']:9.3f}-{e['last']:9.3f} video {S.vt(e['first'])} "
                   f"area 0x{e['area']:04x} {e['aname'][0]} ({e['aname'][1]}) lvl {lv} msgs {e['n']}")
     elif cmd == 'ents':
-        flt = args[0] if args else ''; N = names(); live = {}
+        flt = args[0] if args else ''; N = names(); live, done = {}, []
         for part, seq, t, s2c, cn, mid, b in sel:
             if s2c and mid == 0x02cb and len(b) >= 16:
-                eid, typ = create(b); live[(cn, eid)] = [t, None, N.get(typ, f'?{typ:08x}'), seq]
+                eid, typ = create(b)
+                if (cn, eid) in live: done.append(((cn, eid), live[(cn, eid)]))   # id reused: keep the earlier lifetime
+                live[(cn, eid)] = [t, None, N.get(typ, f'?{typ:08x}'), seq]
             elif s2c and mid == 0x02cd and len(b) >= 6:
                 k = (cn, decoders.oid(b))
                 if k in live and live[k][1] is None: live[k][1] = t
-        for (cn, eid), (a, z, n, seq) in sorted(live.items(), key=lambda x: x[1][0]):
+        for (cn, eid), (a, z, n, seq) in sorted(done + list(live.items()), key=lambda x: (x[1][0], x[1][3])):
             if flt.lower() in n.lower():
                 print(f"conn {cn:3} {eid:#08x} {a:9.3f} ({S.vt(a)}) -> {'alive' if z is None else f'{z:9.3f} ({z - a:7.3f} s)'} seq {seq} {n}")
     elif cmd == 'win':
@@ -331,14 +350,12 @@ def main(argv):
         c = collections.Counter((r[3], r[5]) for r in sel)
         for (s2c, mid), n in sorted(c.items(), key=lambda x: -x[1]):
             print(f"{'S>C' if s2c else 'C>S'} {f'0x{mid:04x}' if mid >= 0 else '0x????'} {n:8} {label(K, s2c, mid)[0]}")
-    elif cmd == 'find':
+    else:   # find (USAGE allows no other command)
         for part, seq, t, s2c, cn, m, b in sel:
             if m == mid:
                 body = decoders.decode(s2c, b) if dec else None
                 print(f"{t:9.3f} {S.vt(t)} #{cn} {'S>C' if s2c else 'C>S'} seq {seq} len {len(b)} "
                       f"{json.dumps(body) if body is not None else b[2:2 + head].hex()}")
-    else:
-        print(__doc__); return 2
     return 0
 
 
