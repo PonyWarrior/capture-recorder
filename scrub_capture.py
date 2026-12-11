@@ -403,37 +403,50 @@ def marker_obj(line, first=False):
     return m
 
 
+class Pairs(list):
+    """A JSON object as its (key, value) pairs: a duplicate key keeps every value."""
+
+
+def json_value(line):
+    """The line parsed with objects as Pairs, or None if it is not JSON."""
+    try:
+        return json.loads(line.lstrip("\ufeff"), object_pairs_hook=Pairs)
+    except (ValueError, RecursionError):
+        return None
+
+
 def json_strings(line):
-    """Every string (keys too) of a line that is JSON but not record.ps1's shape, decoded: a name written as \\u
-    escapes is only seen this way. [] if the line is not JSON."""
+    """Every string (keys too, every value of a duplicate key) of a line that is JSON but not record.ps1's shape,
+    decoded: a name written as \\u escapes is only seen this way. [] if the line is not JSON."""
     out = []
 
     def walk(v):
         if isinstance(v, str):
             out.append(v)
+        elif isinstance(v, Pairs):
+            for k, x in v:
+                out.append(k)
+                walk(x)
         elif isinstance(v, list):
             for x in v:
                 walk(x)
-        elif isinstance(v, dict):
-            for k, x in v.items():
-                out.append(k)
-                walk(x)
     try:
-        walk(json.loads(line.lstrip("\ufeff")))
-    except (ValueError, RecursionError):
-        return []
+        walk(json_value(line))
+    except RecursionError:   # parsed, but too deep to walk
+        return [line]
     return out
 
 
 def scrub_json(v, names):
-    """v with learned names and local paths scrubbed in every string (keys too)."""
+    """v (from json_value) as JSON text, learned names and local paths scrubbed in every string (keys too), duplicate
+    keys kept."""
     if isinstance(v, str):
-        return scrub_local(scrub_text(v, names))
+        return json.dumps(scrub_local(scrub_text(v, names)))
+    if isinstance(v, Pairs):
+        return "{" + ", ".join(f"{scrub_json(k, names)}: {scrub_json(x, names)}" for k, x in v) + "}"
     if isinstance(v, list):
-        return [scrub_json(x, names) for x in v]
-    if isinstance(v, dict):
-        return {scrub_json(k, names): scrub_json(x, names) for k, x in v.items()}
-    return v
+        return "[" + ", ".join(scrub_json(x, names) for x in v) + "]"
+    return json.dumps(v)
 
 
 def marker_text(text):
@@ -461,11 +474,11 @@ def scrub_markers(text, names):
         if m is None:
             text_line = scrub_local(scrub_text(line, names))
             if any(scrub_local(scrub_text(s, names)) != s for s in json_strings(line)):   # a name in \u escapes
+                eol = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
                 try:
-                    eol = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
-                    text_line = json.dumps(scrub_json(json.loads(line.lstrip("\ufeff")), names)) + eol
-                except (ValueError, RecursionError):
-                    pass
+                    text_line = scrub_json(json_value(line), names) + eol
+                except RecursionError:   # too deep to rebuild: blank the line
+                    text_line = eol
             out.append(text_line)
             continue
         changed = False

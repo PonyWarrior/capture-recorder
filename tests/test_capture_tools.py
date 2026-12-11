@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import threading
 import types
 import unittest
@@ -808,15 +809,15 @@ class Summary(unittest.TestCase):
             self.assertIn("part 2 seq 8, zone 2, video", text); self.assertIn("marker 4 '': at None\n", text)
             # a name learned from the records in a label: the check says LEAK, the scrub blanks it; the same name as
             # \\u escapes in a line not in record.ps1's shape: the check sees it, the scrub removes it
-            for text in ('{"marker": 2, "note": "\\u004dark_Name"}\n',
+            for text in ('{"marker": 2, "note": "\\u004dark_Name"}\n', '{"marker": 3, "label": "Mark_Name", "label": "x"}\n',
                          json.dumps({"marker": 1, "time": at(4), "label": "Mark_Name"}) + "\n"
-                         + '{"marker": 2, "note": "\\u004dark_Name"}\n'):
+                         + '{"marker": 2, "note": "\\u004dark_Name"}\n{"marker": 3, "label": "\\u004dark_Name", "label": "x"}\n'):
                 Path(f"{base}.markers.txt").write_text(text, encoding="utf-8")
                 self.assertTrue(any(s == "LEAK" and ".markers.txt" in t
                                     for s, t in check_capture.check_path(Path(f"{base}.jsonl"))), text)
             scrub_capture.scrub_files([Path(f"{base}.jsonl"), Path(f"{base}-part2.jsonl")])
             lines = Path(f"{base}.markers.txt").read_text(encoding="utf-8").splitlines()
-            self.assertNotIn("Mark_Name", repr([json.loads(x) for x in lines]))
+            self.assertNotIn("Mark_Name", repr([json.loads(x, object_pairs_hook=list) for x in lines]))   # duplicate keys too
             self.assertFalse([x for x in check_capture.check_path(Path(f"{base}.jsonl")) if x[0] == "LEAK"])
 
 
@@ -898,6 +899,12 @@ class Summary(unittest.TestCase):
             sm, text = capture_summary.write(Path(f"{base}.jsonl"))
             self.assertEqual([(x["first_seq"], x["t_end"], x["messages"], x["markers"]) for x in sm["zones"]],
                              [(2, 3, 2, []), (5, 5, 2, [1])])
+            # many markers after the last record: each placed at it, without a scan per marker
+            Path(f"{base}.markers.txt").write_text("".join(json.dumps({"marker": n, "time": at(9000 + n)}) + "\n"
+                                                           for n in range(1, 50001)), encoding="utf-8")
+            began = time.monotonic(); sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertLess(time.monotonic() - began, 20)
+            self.assertEqual({(m["part"], m["seq"]) for m in sm["markers"]}, {(1, 5)})   # the record with the largest t
             # an unreadable markers file (here a folder): no markers, the summary is still written
             Path(f"{base}.markers.txt").unlink(); Path(f"{base}.markers.txt").mkdir()
             sm, _ = capture_summary.write(Path(f"{base}.jsonl"))

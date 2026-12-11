@@ -236,10 +236,13 @@ def summarize(first, exe=None, scrub=None):
         if drop is not None:
             part["sampled_out"] = drop
         out_parts.append(part)
+    best, carry = [], None   # best[k]: the latest record at or before marker time mt[k] (the gaps are in t order)
+    for j in range(len(mt)):
+        carry = latest.get(j, carry)
+        best.append(carry)
     for m in marks:   # the latest record (by t, then seq) at or before the marker
         if m["t"] is not None:
-            k = bisect.bisect_left(mt, m["t"])
-            hit = next((latest[j] for j in range(k, -1, -1) if j in latest), None)
+            hit = best[bisect.bisect_left(mt, m["t"])]
             if hit:
                 m.update(part=hit[2], seq=hit[1])
     summary = {
