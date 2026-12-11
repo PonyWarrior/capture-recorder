@@ -18,14 +18,32 @@ import time
 import frida
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
+import client_version  # noqa: E402
+import consent  # noqa: E402
 import scrub_capture  # noqa: E402
+
+
+def process_exe(device, pid):
+    found = device.enumerate_processes(pids=[pid], scope="metadata")
+    return found[0].parameters.get("path") if found else None
 
 
 def is_exe(device, pid, path):
     """A target given as a full path: only a process started from that exe (another copy of the game is not it)."""
-    found = device.enumerate_processes(pids=[pid], scope="metadata")
-    got = found[0].parameters.get("path") if found else None
+    got = process_exe(device, pid)
     return bool(got) and os.path.normcase(os.path.realpath(got)) == os.path.normcase(os.path.realpath(path))
+
+
+def gate(exe):
+    """The client build of this exe (the capture header, with the exe's path: home folder and user name replaced) if
+    verified (listed in verified-versions.json, or not newer than the newest listed), else SystemExit saying what was
+    found and what is verified. Reads the exe file only. No override (README.md, "Verified client versions")."""
+    if not exe:
+        raise SystemExit("can't read the client process's exe path, so its build can't be checked: not attaching")
+    try:
+        return client_version.check(exe) | {"path": scrub_capture.scrub_local(os.path.realpath(exe))}
+    except (client_version.NotVerified, OSError) as exc:
+        raise SystemExit(str(exc))
 
 
 def now():
@@ -64,6 +82,14 @@ class Records:
         self.lock = lock
         # --samples K: per part, only the first K records of each (connection kind, direction, id); 0 = all
         self.samples, self.seen, self.kinds, self.dropped = samples, {}, {}, 0
+        self.header = None
+
+    def begin(self, client):
+        """The header line, {"client": the verified build (gate())}, first in this part and in every later one."""
+        with self.lock:
+            self.header = json.dumps({"client": client}) + "\n"
+            self.file.write(self.header)
+            self.file.flush()
 
     def sampled(self, rec, keep=False):
         """--samples: True if this record is kept. A connection's first client message (its opening, which gives its
@@ -123,6 +149,9 @@ class Records:
                 f = open(new, "x", encoding="utf-8")   # first: if it fails, the current part goes on
             except OSError as exc:
                 return {"rotated": None, "reason": f"can't open the next part: {exc}"}
+            if self.header:
+                f.write(self.header)
+                f.flush()
             self.file.close()
             out = {"rotated": len(self.parts) + 1, "records": os.path.basename(new),
                    "finished": os.path.basename(self.parts[-1]), "count": self.count}
@@ -143,7 +172,7 @@ class Records:
     def close(self):
         """Close the current part (removed if empty) and give every part the final scrub pass with every name learned."""
         with self.lock:
-            empty = self.file.tell() == 0
+            empty = self.count == 0   # the header alone
             self.file.close()
         if empty:   # nothing recorded (e.g. the attach failed): don't block a rerun with the same name
             os.remove(self.parts.pop())
@@ -157,7 +186,8 @@ class Records:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("target", help="pid, process name, or the exe's full path (only a process started from it)")
+    ap.add_argument("target", help="pid, process name (the build checked is the one that process runs), or the exe's "
+                    "full path or its install folder (only a process started from that exe)")
     ap.add_argument("scripts", nargs="+", help="JS files, loaded in order")
     ap.add_argument("--follow", action="store_true",
                     help="wait for a NEW process with this name (attach as it starts) instead of attaching to the running one")
@@ -187,6 +217,12 @@ def main():
         ap.error("--samples needs --records and K >= 0")
     if args.records:
         args.finish_rpc = "finish"   # the last batch, still queued in the script
+    consent.ensure()   # the risk warning, accepted once; before any file, detection or attach
+    if os.path.isdir(args.target):   # an install folder: its game exe
+        try:
+            args.target = client_version.game_exe(args.target)
+        except client_version.NoInstall as exc:
+            ap.error(str(exc))
 
     lock = threading.Lock()   # Frida's callbacks run on its own threads
     # Opened before --follow's wait, so a bad path fails now and not as the game starts. A records file is never appended
@@ -210,6 +246,8 @@ def main():
             records.discard()
 
     try:
+        if os.path.dirname(args.target):   # a full path: refuse an unverified build now, not as the game starts
+            gate(args.target)
         device = frida.get_local_device()
         if args.follow:
             # Catch the client's startup traffic: a process that starts after this runner was launched, not the one running.
@@ -232,6 +270,9 @@ def main():
                 time.sleep(0.02)
         else:
             pid = pick_pid(device, args.target)
+        client = gate(process_exe(device, pid))   # the exe this process runs, before anything is attached or written
+        if records:
+            records.begin(client)
     except KeyboardInterrupt:   # Ctrl-C while waiting
         drop_files()
         return 1

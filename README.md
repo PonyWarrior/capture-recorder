@@ -3,7 +3,11 @@
 > **WARNING.** This tool attaches [Frida](https://frida.re) to the official Path of Exile client and hooks its network
 > code. Doing that breaks Grinding Gear Games' terms of use and **may get your account banned**. Use it at your own
 > risk, on your own account, and only if you accept that risk. A capture is a record of your own session: **never share
-> one without checking it first** (see "What is removed, and the limits" below).
+> one without checking it first** (README.md, "What is removed, and the limits").
+>
+> On the first run the launcher and run.py show this warning and ask whether you accept the risk: only `yes` goes on.
+> The answer is kept in `%LOCALAPPDATA%\capture-recorder\risk-accepted.json` (with the warning's hash, so a changed
+> warning is asked again); delete that file to be asked again.
 
 I wrote this to record my own Path of Exile client's game messages, both directions, to a JSONL file for protocol
 research and emulator work. It records every message of the login and instance connections, server → client **after
@@ -25,28 +29,35 @@ This is not affiliated with or endorsed by Grinding Gear Games.
 ## Quick start
 
 1. Close the game.
-2. Double-click **`Record capture.cmd`**. It finds the game (Steam libraries, then the standalone install; or run
-   `powershell -File record.ps1 -Exe "<path to PathOfExileSteam.exe or PathOfExile.exe>"`), checks the hooks fit this
-   game build (`capture_sigs.py`), and asks for a full or a sample capture.
+2. Double-click **`Record capture.cmd`**. It picks the game install to record (see "Which install"; or run
+   `powershell -File record.ps1 -Exe "<PathOfExileSteam.exe or PathOfExile.exe, or its install folder>"`), checks
+   this game build is a verified one (`client_version.py`, see "Verified client versions") and that the hooks fit it
+   (`capture_sigs.py`), and asks for a full or a sample capture.
 3. Start the game when told; the recorder attaches as it starts, so the login is recorded too.
 4. Play. In the launcher window: **N** = next item (ends the current part, asks an optional label, goes on recording),
    **C** = check the current part, **S** = stop cleanly. **Stop with S before closing the game.**
-5. At S it scrubs all parts again, decodes them and checks every part (OK / WAIT / LEAK), then writes a session
+5. At S it scrubs all parts again, decodes them and checks every part (OK / WAIT / LEAK / UNVERIFIED), then writes a session
    summary. Files go to `logs\capture-<time>*` next to the scripts. A LEAK offers to delete the capture.
 
 Manual use:
 
 ```
+python client_version.py "<path>\PathOfExileSteam.exe"              # offline: is this build verified? (exit 1 if not)
+python client_version.py --find                                      # which install would be recorded (exit 2: pick one)
 python capture_sigs.py "<path>\PathOfExileSteam.exe"                 # offline: do the hooks match this build?
 python frida\run.py PathOfExileSteam.exe --follow --records logs\cap.jsonl --log logs\cap.log frida\record-all.js
 python scrub_capture.py logs\cap.jsonl                               # blank names again with everything learned
-python check_capture.py logs\cap.jsonl                               # OK / WAIT / LEAK per check
+python check_capture.py logs\cap.jsonl                               # OK / WAIT / LEAK / UNVERIFIED per check
 python capture_decode.py logs\cap.jsonl                              # logs\cap.timeline.txt + logs\cap.summary.txt
 python capture_summary.py logs\cap.jsonl --exe "<path>\PathOfExileSteam.exe"
 ```
 
 - `--follow` waits for a new process with that name (or exe path, or pid) and attaches as it starts. Without it run.py
   attaches to a running client (a connection already open has no opening message then: its kind shows as `?`).
+- run.py records only a verified client build: before it attaches it reads the exe file of the very process it is
+  about to attach to (never the running game) and exits with an error if that build is newer than every build in
+  `verified-versions.json` and not listed. The target may also be an install folder (its game exe). Given a full exe
+  path or a folder it checks that exe before waiting, too, and then only attaches to a process started from it.
 - The `--records` file must not exist yet. Stop with Ctrl-C before closing the game: run.py then flushes the last batch
   and detaches. It never kills the client.
 - `--no-redact` keeps credentials and doesn't scrub: only for checking against a server you run yourself.
@@ -60,6 +71,8 @@ python capture_summary.py logs\cap.jsonl --exe "<path>\PathOfExileSteam.exe"
 | `Record capture.cmd`, `record.ps1` | the launcher: checks, start, N / C / S, scrub, decode, check, summary |
 | `frida\record-all.js` | the Frida script: finds the hook sites by signature, copies messages into a queue |
 | `frida\run.py` | the runner: attaches, writes the records (scrubbed), parts, samples, clean stop |
+| `client_version.py` | identifies a client build (exe SHA-256, file version, link time) and checks it against `verified-versions.json` |
+| `verified-versions.json` | the client builds the recorder was verified on, and the message ids its redaction and scrubbing cover on each |
 | `capture_sigs.py` | checks the signatures against an exe on disk, without running it |
 | `scrub_capture.py` | blanks identifiable information in place, same lengths |
 | `check_capture.py` | is a capture complete and clean? |
@@ -70,6 +83,12 @@ python capture_summary.py logs\cap.jsonl --exe "<path>\PathOfExileSteam.exe"
 | `tests\` | self-tests, no client needed: `python tests\test_capture_tools.py` |
 
 ## Output (one JSON object per line)
+
+Each part starts with a header line, `{"client": {...}}`: the build it was recorded on, read from the exe of the
+process run.py attached to (`game_version` (null when it isn't listed but not newer than a listed build, then
+`not_newer_than` names that build), `exe` name, `size`, `file_version`, `link_time`, `sha256`, and `path`, that
+exe's path with your home folder and user name replaced). Captures made before this check have no header: they are
+from past builds. Every other line is one message:
 
 | key | meaning |
 |---|---|
@@ -113,7 +132,9 @@ client uses them:
 
 A layout that doesn't parse has its payload zeroed (fail-closed). The text files next to a capture get learned names,
 your home folder and Windows user name replaced. `check_capture.py` re-runs the scrubber as a dry run: anything it would
-still change, a chat record without `scrubbed`, or a learned name in a text file is a **LEAK**.
+still change, a chat record without `scrubbed`, or a learned name in a text file is a **LEAK**. A capture whose header
+names a build newer than every build in `verified-versions.json` and not listed is **UNVERIFIED** (exit code 3; a
+LEAK still wins with 1). A capture without a header is from before the version check, so from a past build: OK.
 
 **Limits — check before sharing:**
 - Names are learned only from the messages above. A name that arrives only elsewhere (party, trade or duel invites,
@@ -138,6 +159,44 @@ instructions.
 
 Hooks only copy bytes into a queue; a 200 ms timer sends batches to run.py, which writes the lines, so the game's
 threads never format anything. Checked on client builds 3.29.3d and 3.30.0e (link time 0x6b0cc6a3).
+
+## Verified client versions
+
+The scrubbing above is only as good as the message layouts it knows, and a new client build can move or change them.
+So the check is about future releases: the recorder records a build listed in `verified-versions.json` (retail
+3.30.0e, `PathOfExileSteam.exe`, SHA-256 `1569091b…f137`, link time `0x6b0cc6a3`, right now) or any build that is
+not newer than the newest listed one; current and past builds count as verified. When a newer build comes out, the
+launcher and run.py stop with an error naming the build they found and the verified ones, and `check_capture.py`
+says UNVERIFIED for a capture whose header names such a build. There is no override flag: update the recorder, or
+verify the new build and add it.
+
+A listed build is its exe's SHA-256 plus its file version (the official exe has no version resource, so that is
+`null`); the hooks are in the exe itself, so no other file is hashed. "Newer" compares the exe's PE link time (the
+build time in its header, always there, later for every release). The exe also holds its version as text
+("3.30.0e"), but finding it means searching the whole 80 MB file for a pattern, and comparing such versions is
+guesswork, so the link time is used. An exe without a link time is never taken for a past build.
+
+### Which install
+
+The build checked must be the one recorded, so the recorder takes, in this order: the exe or install folder you
+give (`record.ps1 -Exe`, alias `-Game`; run.py's target), else the game process running now (its exe is the build
+it would record; the launcher then asks you to close it and records that exe when it starts again), else the only
+install it finds (Steam's `libraryfolders.vdf` and each library's `appmanifest_238960.acf`, then the standalone
+`Grinding Gear Games\Path of Exile`). If it finds several and none is running, it asks you to pick one instead of
+guessing. Whatever was chosen, run.py checks the exe of the process it attaches to again, right before attaching.
+
+To verify a new build:
+1. `python client_version.py "<path>\PathOfExileSteam.exe"` prints the build's fields (and exits 1 while it is
+   newer than every listed build). `python capture_sigs.py` on the same exe must find each hook once (else see "A new client build" below).
+2. Add an entry to a local copy of `verified-versions.json` with those fields, `game_version` from the patch notes and
+   today's date in `verified`, so you can record a short **test session**: log in, open the character list, walk into
+   a town and an area, chat once, open the friends and guild panels. Don't share it.
+3. Run `scrub_capture.py` and `check_capture.py` on every part: everything OK, no LEAK. Then look for your account and
+   character names yourself in the records (as UTF-8, UTF-16LE and hex) and in the text files: none may be left. A
+   message id that moved (e.g. the character list going from 0x0015 to 0x0017) shows up here: fix the scrubber and
+   its tests first, then record a new test session.
+4. Fill in `redacted` and `scrubbed` with the ids the scrubber covers on that build, delete the test session and send
+   the entry with any fixes. An entry is only added after these steps.
 
 ### A new client build
 

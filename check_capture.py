@@ -3,22 +3,24 @@ recording, and is what record.ps1 runs.)
 
     python check_capture.py logs/capture-X.jsonl
 
-Prints one line per check: OK, WAIT (not seen yet: play on) or LEAK (recorded what a capture must not
+Prints one line per check: OK, WAIT (not seen yet: play on), LEAK (recorded what a capture must not
 hold, a secret or identifiable information: delete the files, or run scrub_capture.py for the identifiable
-information).
-Exit code: 0 all OK, 2 something still missing, 1 a LEAK.
+information) or UNVERIFIED (the header's client build is newer than every build in verified-versions.json and not
+listed; a capture without a header is from before the version check, so from a past build: OK).
+Exit code: 0 all OK, 2 something still missing, 1 a LEAK, 3 UNVERIFIED (and no LEAK).
 """
 import copy
 import json
 import sys
 from pathlib import Path
 
+import client_version
 import scrub_capture
 
 OPENERS = {0x0002: "login", 0x000F: "instance"}   # as capture_decode.py
 
 
-def pii(recs, kind, texts=None, context=(), names=()):
+def pii(recs, kind, texts=None, context=(), names=(), header_path=None):
     """[(status, text)]: what scrub_capture.py would still change (a dry run), chat records without their scrub mark,
     and names learned from the capture found in the text files (texts: {file name: content}). names: already learned
     from the session's other parts (main() streams them; their records then come as slim context)."""
@@ -49,13 +51,18 @@ def pii(recs, kind, texts=None, context=(), names=()):
             out.append(("LEAK", f"{name}: {len(hits)} names learned from the capture; run scrub_capture.py"))
         if name.endswith(scrub_capture.LOCAL) and scrub_capture.local_hits(text):
             out.append(("LEAK", f"{name}: this PC's home folder or user name; run scrub_capture.py"))
+    if header_path:
+        if scrub_capture.text_hits(header_path, s.names):
+            out.append(("LEAK", "capture header path: name learned from the capture; run scrub_capture.py"))
+        if scrub_capture.local_hits(header_path):
+            out.append(("LEAK", "capture header path: this PC's home folder or user name; run scrub_capture.py"))
     if not out:
         n = sum("scrubbed" in r for r in recs)
         out.append(("OK", f"identifiable info scrubbed ({n} records, {len(chat)} chat)"))
     return out
 
 
-def check(recs, texts=None, context=(), names=(), total=None):
+def check(recs, texts=None, context=(), names=(), total=None, header_path=None):
     """[(status, text)] for the records of one capture, or of one part of a session (run.py --rotate-file) with the
     session's other parts as context: connection kinds and the "recorded yet" checks (WAIT) use the whole session;
     redaction and scrubbing (LEAK) checks look only at this part's records."""
@@ -115,7 +122,8 @@ def check(recs, texts=None, context=(), names=(), total=None):
         need(z, "zone change recorded", "a second game connection without a 0x0027 before it")
     else:
         out.append(("WAIT", "no zone change yet (change area once)"))
-    return out + pii([r for r in recs if r["seq"] in mine], kind, texts, [r for r in recs if r["seq"] not in mine], names)
+    return out + pii([r for r in recs if r["seq"] in mine], kind, texts, [r for r in recs if r["seq"] not in mine],
+                     names, header_path=header_path)
 
 
 def slim(path, scrubber, count):
@@ -151,12 +159,34 @@ def check_path(path):
     stem = str(path.with_suffix(""))
     texts = {Path(stem + e).name: Path(stem + e).read_text(encoding="utf-8", errors="replace")
              for e in scrub_capture.SIBLINGS if Path(stem + e).exists()}
-    return check(recs, texts, context, s.names, n[0])
+    head = scrub_capture.header(path)
+    hp = head.get("path") if isinstance(head, dict) and isinstance(head.get("path"), str) else None
+    return [client(head)] + check(recs, texts, context, s.names, n[0], header_path=hp)
+
+
+def client(build):
+    """(status, text) for the client build in a capture's header: a verified build (listed, or not newer than the
+    newest listed), else UNVERIFIED (its scrubbing was never checked on that build, so the checks below can't vouch
+    for it). No header: a capture from before the version check, so a past build."""
+    if build is None:
+        return "OK", "no client build in the capture header (recorded before the version check: a past build)"
+    try:
+        e = client_version.verify(build)
+    except client_version.NotVerified:
+        return "UNVERIFIED", (f"client build newer than every verified build: {client_version.describe(build)}; "
+                              + client_version.HINT)
+    if e["game_version"] is None:
+        return "OK", (f"client build not newer than verified {e['not_newer_than']} "
+                      f"({client_version.describe(build)})")
+    return "OK", f"client build verified: {e['game_version']} ({client_version.describe(build)})"
+
+
+STATUSES = ["OK", "LEAK", "WAIT", "UNVERIFIED"]   # by status() code
 
 
 def status(res):
     statuses = {s for s, _ in res}
-    return 1 if "LEAK" in statuses else 2 if "WAIT" in statuses else 0
+    return 1 if "LEAK" in statuses else 3 if "UNVERIFIED" in statuses else 2 if "WAIT" in statuses else 0
 
 
 def main():

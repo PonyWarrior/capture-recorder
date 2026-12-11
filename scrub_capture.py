@@ -323,7 +323,31 @@ class Scrubber:
         return changed
 
 
+def is_header(r):
+    return isinstance(r, dict) and "client" in r and "seq" not in r
+
+
+def header(path):
+    """The client build in a capture file's header (run.py writes {"client": ...} as each part's first line;
+    client_version.py), or None: no header (recorded before the version check). A header line whose "client" value
+    is not a dict returns {} so check_capture flags it UNVERIFIED instead of treating it as headerless."""
+    line = ""
+    with open(path, encoding="utf-8") as f:
+        for raw in f:
+            if raw.strip():
+                line = raw
+                break
+    try:
+        first = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    if not is_header(first):
+        return None
+    return first["client"] if isinstance(first["client"], dict) else {}
+
+
 def read(path):
+    """The records of one capture file (not its header)."""
     lines = [line for line in Path(path).read_text(encoding="utf-8").splitlines() if line.strip()]
     recs = []
     for i, line in enumerate(lines):
@@ -332,7 +356,7 @@ def read(path):
         except json.JSONDecodeError:
             if i != len(lines) - 1:   # only the last line may be half written (still recording)
                 raise
-    return recs
+    return [r for r in recs if not is_header(r)]
 
 
 def text_hits(text, names):
@@ -376,20 +400,25 @@ def session_parts(path):
 
 
 def records(path):
-    """The records of one capture file, one at a time (read() without holding them all: a session can be GBs)."""
+    """The records of one capture file, one at a time (read() without holding them all: a session can be GBs), not
+    its header."""
     with open(path, encoding="utf-8") as f:
         prev = None
         for line in f:
             if not line.strip():
                 continue
             if prev is not None:
-                yield json.loads(prev)   # not the last line: must parse
+                r = json.loads(prev)   # not the last line: must parse
+                if not is_header(r):
+                    yield r
             prev = line
         if prev is not None:
             try:
-                yield json.loads(prev)
+                r = json.loads(prev)
             except json.JSONDecodeError:   # only the last line may be half written (still recording)
-                pass
+                return
+            if not is_header(r):
+                yield r
 
 
 def part_number(path):
@@ -423,7 +452,15 @@ def scrub_files(paths, scrubber=None, context=None, texts=True):
                 s._kind(r, bytearray.fromhex(r["hex"]))
             continue
         tmp = p.with_suffix(".scrub.tmp")
+        head = header(p)
         with open(tmp, "w", encoding="utf-8") as f:
+            if head is not None:
+                if isinstance(head, dict) and isinstance(head.get("path"), str):
+                    cleaned = scrub_local(scrub_text(head["path"], s.names))
+                    if cleaned != head["path"]:
+                        head = head | {"path": cleaned}
+                        changed["header"] += 1
+                f.write(json.dumps({"client": head}) + "\n")
             for r in records(p):
                 for rule, did in s.scrub(r).items():
                     changed[rule] += did

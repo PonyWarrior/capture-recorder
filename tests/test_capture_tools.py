@@ -24,7 +24,15 @@ sys.path[:0] = [str(SCRIPTS), str(SCRIPTS / "frida")]
 import capture_compare as cc  # noqa: E402
 import capture_decode as cd  # noqa: E402
 import check_capture  # noqa: E402
+import client_version  # noqa: E402
+import consent  # noqa: E402
 import scrub_capture  # noqa: E402
+
+# Never the real %LOCALAPPDATA%: the risk warning counts as accepted in a temporary one (run.py subprocesses inherit
+# it); the Consent tests use their own
+_appdata = tempfile.TemporaryDirectory()
+os.environ["LOCALAPPDATA"] = _appdata.name
+consent.accept()
 
 
 def quiet(fn, *args):
@@ -44,8 +52,13 @@ def w(s):
     return len(s).to_bytes(2, "big") + wstr_bytes(s)
 
 
-def write_jsonl(path, recs):
-    path.write_text("".join(json.dumps(r) + "\n" for r in recs), encoding="utf-8")
+# the capture header run.py writes: a build listed in verified-versions.json
+VERIFIED_CLIENT = {k: client_version.load()[0][k] for k in ("game_version", "exe", "size", "file_version", "link_time", "sha256")}
+
+
+def write_jsonl(path, recs, client=VERIFIED_CLIENT):
+    head = [{"client": client}] if client else []
+    path.write_text("".join(json.dumps(r) + "\n" for r in head + recs), encoding="utf-8")
 
 
 def rec(seq, conn, d, b, framed="send", kept=False):
@@ -739,7 +752,7 @@ class Scripts(unittest.TestCase):
         import py_compile
         with tempfile.TemporaryDirectory() as d:
             for f in ("frida/run.py", "capture_sigs.py", "scrub_capture.py", "check_capture.py", "obs_sync.py",
-                      "capture_summary.py"):
+                      "capture_summary.py", "client_version.py", "consent.py"):
                 py_compile.compile(str(SCRIPTS / f), doraise=True, cfile=str(Path(d) / "x.pyc"))
 
     def test_run_refuses_recorder_without_records(self):
@@ -793,6 +806,382 @@ class Target(unittest.TestCase):
                 run.pick_pid(dev, str(Path(d) / "x" / "Game.exe"))
             del procs[12]   # it exited between the listing and the path lookup
             self.assertFalse(run.is_exe(dev, 12, str(mine)))
+
+
+class ClientVersion(unittest.TestCase):
+    """verified-versions.json: the recorder only records, and the checker only passes, verified client builds."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        self.exe = Path(self.dir.name) / "PathOfExileSteam.exe"
+        self.exe.write_bytes(b"MZ not really a game")   # read as a file only, never run
+        self.sha = client_version.identify(self.exe)["sha256"]
+        self.entry = {"game_version": "3.30.0e", "exe": "PathOfExileSteam.exe", "file_version": None,
+                      "sha256": self.sha.upper(), "verified": "2026-12-11"}
+
+    def use(self, *entries):   # a verified-versions.json with these entries, for run.py and check_capture.py
+        f = Path(self.dir.name) / "verified-versions.json"
+        f.write_text(json.dumps({"verified": list(entries)}), encoding="utf-8")
+        patch = unittest.mock.patch.object(client_version, "VERIFIED", f)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_shipped_list(self):
+        entries = client_version.load()
+        self.assertTrue(entries)
+        for e in entries:
+            self.assertEqual(len(e["sha256"]), 64)
+            self.assertTrue({"game_version", "exe", "file_version", "size", "link_time", "verified", "redacted",
+                             "scrubbed"} <= set(e), e)
+            self.assertIn("0x0017", e["scrubbed"]["login S2C"])
+
+    def test_verified_passes(self):
+        build = client_version.check(self.exe, [self.entry])
+        self.assertEqual(build["game_version"], "3.30.0e")
+        self.assertEqual((build["exe"], build["sha256"], build["file_version"]), (self.exe.name, self.sha, None))
+        self.assertNotIn(self.dir.name, json.dumps(build))   # the exe's name only, not its folder
+
+    def test_unknown_version_fails(self):
+        other = self.entry | {"sha256": "ab" * 32}
+        with self.assertRaises(client_version.NotVerified) as cm:
+            client_version.check(self.exe, [other])
+        msg = str(cm.exception)
+        self.assertIn("client build not verified for recording (newer than every verified build): "
+                      f"{self.exe.name}, file version none, link time none, SHA-256 {self.sha}", msg)
+        self.assertIn("3.30.0e: PathOfExileSteam.exe, file version none, link time none, SHA-256 " + "ab" * 32, msg)
+        self.assertIn("Update the recorder or verify this version", msg)
+        with self.assertRaises(client_version.NotVerified) as cm:
+            client_version.check(self.exe, [])
+        self.assertIn("verified builds:\n  none", str(cm.exception))
+        # the command line: exit 1, the build on stdout (a new entry's fields), the error on stderr
+        self.use(other)
+        run = subprocess.run([sys.executable, str(SCRIPTS / "client_version.py"), str(self.exe)], capture_output=True,
+                             text=True, env=os.environ | {"PYTHONPATH": ""}, cwd=self.dir.name)
+        self.assertNotEqual(run.returncode, 0)   # its own verified-versions.json lists another build anyway
+        self.assertEqual(json.loads(run.stdout)["sha256"], self.sha)
+        self.assertIn("update the recorder or verify this version", run.stderr.lower())
+
+    def test_same_version_other_hash_newer_fails(self):
+        # same game version, exe name and file version, another hash and a later link time (a hotfix): not verified
+        e = VERIFIED_CLIENT | {"verified": "2026-12-11"}
+        newer = VERIFIED_CLIENT | {"sha256": "ab" * 32, "link_time": "0x6b0cc6a4"}
+        with self.assertRaises(client_version.NotVerified) as cm:
+            client_version.verify(newer, [e])
+        self.assertIn("newer than every verified build", str(cm.exception))
+        # same hash, another file version, no link time: not the verified build either
+        with self.assertRaises(client_version.NotVerified):
+            client_version.check(self.exe, [self.entry | {"file_version": "3.30"}])
+        # no link time at all (not a PE file): never counted as a past build
+        with self.assertRaises(client_version.NotVerified):
+            client_version.verify(VERIFIED_CLIENT | {"sha256": "ab" * 32, "link_time": None}, [e])
+
+    def test_past_builds_accepted(self):
+        # current and past builds count as verified: a 3.29.3d exe (link 0x6af26d5e), the same link time as the
+        # newest entry with another hash; the shipped list
+        for lt in ("0x6af26d5e", VERIFIED_CLIENT["link_time"]):
+            old = VERIFIED_CLIENT | {"exe": "Game.exe", "sha256": "cd" * 32, "link_time": lt}
+            self.assertEqual(client_version.verify(old), {"game_version": None, "not_newer_than": "3.30.0e"})
+        # the newest entry decides, whatever the list's order
+        older = VERIFIED_CLIENT | {"game_version": "3.29.3d", "sha256": "ef" * 32, "link_time": "0x6af26d5e",
+                                   "verified": "2026-12-08"}
+        e = VERIFIED_CLIENT | {"verified": "2026-12-11"}
+        mid = VERIFIED_CLIENT | {"sha256": "cd" * 32, "link_time": "0x6b000000"}
+        self.assertEqual(client_version.verify(mid, [e, older])["not_newer_than"], "3.30.0e")
+        with self.assertRaises(client_version.NotVerified):
+            client_version.verify(mid, [older])
+        # run.py records it, with the header saying which verified build it is not newer than
+        sys.modules.setdefault("frida", types.ModuleType("frida"))
+        import run
+        old = {k: v for k, v in VERIFIED_CLIENT.items() if k != "game_version"} | {"sha256": "cd" * 32,
+                                                                                    "link_time": "0x6af26d5e"}
+        with unittest.mock.patch.object(client_version, "identify", lambda exe: dict(old)):
+            header = run.gate("Game.exe")
+        self.assertEqual(header.pop("path"), scrub_capture.scrub_local(os.path.realpath("Game.exe")))
+        self.assertEqual(header, {"not_newer_than": "3.30.0e", "game_version": None} | old)
+
+    def test_run_gate(self):
+        sys.modules.setdefault("frida", types.ModuleType("frida"))
+        import run
+        self.use(self.entry)
+        self.assertEqual(run.gate(str(self.exe))["game_version"], "3.30.0e")
+        self.use(self.entry | {"sha256": "cd" * 32})
+        with self.assertRaises(SystemExit) as cm:
+            run.gate(str(self.exe))
+        self.assertIn(self.sha, str(cm.exception.code))
+        self.assertIn("update the recorder or verify this version", str(cm.exception.code).lower())
+        with self.assertRaises(SystemExit) as cm:
+            run.gate(None)   # the process's exe path unknown: not attached either
+        self.assertIn("not attaching", str(cm.exception.code))
+
+    def install(self, lib, installdir="Path of Exile"):   # a fake Steam library holding the game (files only)
+        (Path(lib) / "steamapps" / "common" / installdir).mkdir(parents=True)
+        (Path(lib) / "steamapps" / f"appmanifest_{client_version.STEAM_APP}.acf").write_text(
+            f'"AppState"\n{{\n\t"appid"\t\t"238960"\n\t"installdir"\t\t"{installdir}"\n}}\n', encoding="utf-8")
+        exe = Path(lib) / "steamapps" / "common" / installdir / "PathOfExileSteam.exe"
+        exe.write_bytes(b"MZ")
+        return str(exe)
+
+    def test_pick_explicit_path(self):
+        d = Path(self.dir.name)
+        a, b = self.install(d / "libA"), self.install(d / "libB", "PoE")
+        # the user's exe or install folder wins over a running game and over the installs found
+        self.assertEqual(client_version.pick(a, running=[b], libraries=[d / "libA", d / "libB"], standalone=[]), a)
+        self.assertEqual(client_version.pick(str(Path(b).parent), running=[a], libraries=[], standalone=[]), b)
+        with self.assertRaises(client_version.NoInstall):   # a folder without the game
+            client_version.pick(str(d / "libA"), libraries=[], standalone=[])
+        with self.assertRaises(client_version.NoInstall):
+            client_version.pick(str(d / "nope.exe"), libraries=[], standalone=[])
+        # one install found and nothing running: that one (appmanifest's installdir, not a fixed folder name)
+        self.assertEqual(client_version.pick(libraries=[d / "libB", d / "empty"], standalone=[]), b)
+
+    def test_pick_from_process_path(self):
+        d = Path(self.dir.name)
+        a, b = self.install(d / "libA"), self.install(d / "libB")
+        # two installs, the game running from one: that one (twice: the same exe through another spelling)
+        self.assertEqual(client_version.pick(running=[b, b.upper()], libraries=[d / "libA", d / "libB"],
+                                             standalone=[]), b)
+        # run.py: the header's build and path come from the exe of the process it attaches to
+        sys.modules.setdefault("frida", types.ModuleType("frida"))
+        import run
+
+        class Device:
+            def enumerate_processes(self, pids=None, scope=None):
+                return [types.SimpleNamespace(pid=7, name="PathOfExileSteam.exe", parameters={"path": b})]
+        self.use({"game_version": "3.30.0e", "exe": "PathOfExileSteam.exe", "file_version": None, "verified": "x",
+                  "sha256": client_version.identify(b)["sha256"]})
+        header = run.gate(run.process_exe(Device(), 7))
+        self.assertEqual(header["game_version"], "3.30.0e")
+        self.assertEqual(header["path"], scrub_capture.scrub_local(os.path.realpath(b)))
+        self.assertNotIn(os.environ.get("USERPROFILE", "\0"), header["path"])
+
+    def test_pick_ambiguous_refused(self):
+        d = Path(self.dir.name)
+        a, b = self.install(d / "libA"), self.install(d / "libB")
+        with self.assertRaises(client_version.NoInstall) as cm:
+            client_version.pick(libraries=[d / "libA", d / "libB"], standalone=[])
+        self.assertIn(a, str(cm.exception))
+        self.assertIn(b, str(cm.exception))
+        self.assertIn("give the exe or install folder to record", str(cm.exception))
+        with self.assertRaises(client_version.NoInstall):   # running from two installs: no guess either
+            client_version.pick(running=[a, b], libraries=[], standalone=[])
+        with self.assertRaises(client_version.NoInstall):   # none at all
+            client_version.pick(libraries=[], standalone=[])
+        # the command line: exit 2, nothing on stdout (record.ps1 then asks); a given folder: its exe
+        found = subprocess.run([sys.executable, str(SCRIPTS / "client_version.py"), "--find", "--running", a,
+                                "--running", b], capture_output=True, text=True)
+        self.assertEqual((found.returncode, found.stdout), (2, ""), found.stderr)
+        found = subprocess.run([sys.executable, str(SCRIPTS / "client_version.py"), "--find", str(Path(a).parent)],
+                               capture_output=True, text=True)
+        self.assertEqual((found.returncode, found.stdout.strip()), (0, a), found.stderr)
+
+    def test_run_refuses_unverified_exe_before_waiting(self):   # a full path: exit before the wait, no files left
+        records = Path(self.dir.name) / "c.jsonl"
+        run = subprocess.run([sys.executable, str(SCRIPTS / "frida/run.py"), str(self.exe), "--follow", "--records",
+                              str(records), str(SCRIPTS / "frida/record-all.js")], capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn(self.sha, run.stderr)
+        self.assertIn("update the recorder or verify this version", run.stderr.lower())
+        self.assertFalse(records.exists())
+
+    def test_header_in_every_part_and_kept_by_scrub(self):
+        sys.modules.setdefault("frida", types.ModuleType("frida"))
+        import run
+        base = Path(self.dir.name) / "capture-h.jsonl"
+        records = run.Records(str(base), scrub_capture.Scrubber(), threading.Lock())
+        records.begin(VERIFIED_CLIENT)
+
+        def one(r):
+            records.write({"type": "records", "records": [{k: v for k, v in r.items() if k != "hex"}]},
+                          bytes.fromhex(r["hex"]))
+        one(rec(0, 1, "S2C", b"\x00\x01"))
+        records.rotate()
+        one(rec(1, 1, "S2C", b"\x00\x01"))
+        records.close()
+        parts = scrub_capture.session_parts(base)
+        self.assertEqual(len(parts), 2)
+        for p in parts:
+            self.assertEqual(json.loads(p.read_text(encoding="utf-8").splitlines()[0]), {"client": VERIFIED_CLIENT})
+            self.assertEqual(scrub_capture.header(p), VERIFIED_CLIENT)
+            self.assertEqual(len(scrub_capture.read(p)), 1)   # the header is not a record
+        quiet(scrub_capture.scrub_files, parts)
+        self.assertEqual([scrub_capture.header(p) for p in parts], [VERIFIED_CLIENT] * 2)
+
+    def test_check_capture_flags_unverified(self):
+        p1 = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 1, "S2C", b"\x00\x04", kept=True),
+              rec(2, 1, "S2C", b"\x00\x16", kept=True), rec(3, 2, "C2S", b"\x00\x0f", kept=True),
+              rec(4, 2, "C2S", b"\x00\x0e", kept=True), rec(5, 2, "S2C", b"\x12\x34\xaa"), rec(6, 2, "C2S", b"\x01\x00\xbb"),
+              rec(7, 2, "S2C", b"\x00\x27", kept=True), rec(8, 3, "C2S", b"\x00\x0f", kept=True)]
+        f = Path(self.dir.name) / "capture-v.jsonl"
+        cases = [(VERIFIED_CLIENT, 0, "OK client build verified: 3.30.0e"),
+                 (None, 0, "OK no client build in the capture header (recorded before the version check: a past build)"),
+                 (VERIFIED_CLIENT | {"sha256": "ef" * 32, "link_time": "0x6af26d5e"}, 0,
+                  "OK client build not newer than verified 3.30.0e"),
+                 (VERIFIED_CLIENT | {"sha256": "ef" * 32, "link_time": "0x6c000000"}, 3,
+                  "UNVERIFIED client build newer than every verified build")]
+        for client, code, line in cases:
+            write_jsonl(f, p1, client)
+            run = subprocess.run([sys.executable, str(Path(check_capture.__file__)), str(f)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, code, run.stdout + run.stderr)
+            self.assertIn(line, " ".join(run.stdout.split()))   # the status column is padded
+        # a LEAK still wins over UNVERIFIED
+        write_jsonl(f, p1 + [rec(9, 1, "S2C", b"\x00\x16\xff")], VERIFIED_CLIENT | {"sha256": "ef" * 32,
+                                                                                  "link_time": "0x6c000000"})
+        self.assertEqual(check_capture.status(check_capture.check_path(f)), 1)
+
+    def test_zero_or_invalid_link_time_and_malformed_headers_fail_closed(self):
+        e = VERIFIED_CLIENT | {"verified": "2026-12-11"}
+        # TimeDateStamp == 0 (/Brepro / stripped header) or negative hex must never count as a past build
+        for bad_lt in ("0x00000000", "0x0", "-0x1", "0x100000000"):
+            with self.assertRaises(client_version.NotVerified):
+                client_version.verify(VERIFIED_CLIENT | {"sha256": "ab" * 32, "link_time": bad_lt}, [e])
+        # identify() turns PE TimeDateStamp == 0 into link_time=None and always closes the PE handle
+        closed = []
+
+        class FakePE:
+            FILE_HEADER = types.SimpleNamespace(TimeDateStamp=0)
+
+            def parse_data_directories(self, *a):
+                pass
+
+            def close(self):
+                closed.append(True)
+
+        zero_exe = Path(self.dir.name) / "zero.exe"
+        zero_exe.write_bytes(b"MZ0")
+        import pefile
+        with unittest.mock.patch.object(pefile, "PE", lambda *a, **kw: FakePE()):
+            info = client_version.identify(zero_exe)
+        self.assertIsNone(info["link_time"])
+        self.assertEqual(closed, [True])
+        # Malformed headers must report UNVERIFIED (never crash or pass as headerless OK)
+        f = Path(self.dir.name) / "capture-bad-hdr.jsonl"
+        p1 = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 1, "S2C", b"\x00\x04", kept=True),
+              rec(2, 1, "S2C", b"\x00\x16", kept=True), rec(3, 2, "C2S", b"\x00\x0f", kept=True),
+              rec(4, 2, "C2S", b"\x00\x0e", kept=True), rec(5, 2, "S2C", b"\x12\x34\xaa"),
+              rec(6, 2, "C2S", b"\x01\x00\xbb"), rec(7, 2, "S2C", b"\x00\x27", kept=True),
+              rec(8, 3, "C2S", b"\x00\x0f", kept=True)]
+        body = "".join(json.dumps(r) + "\n" for r in p1)
+        for hdr in ('{"client": null}\n', '{"client": {}}\n', '{"client": "bad"}\n',
+                    '\n' + json.dumps({"client": VERIFIED_CLIENT | {"sha256": "ef" * 32,
+                                                                    "link_time": "0x6c000000"}}) + "\n"):
+            f.write_text(hdr + body, encoding="utf-8")
+            self.assertEqual(check_capture.status(check_capture.check_path(f)), 3, hdr)
+
+    def test_header_path_scrubbed_and_checked(self):
+        # Header path leaking a learned name or local home folder is flagged LEAK and fixed by scrub_capture.
+        f = Path(self.dir.name) / "capture-hdr-pii.jsonl"
+        home = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+        char_list = b"\x00\x17\x01" + w("SecretHero") + w("Standard") + bytes(14) + b"\x00\x18\x00\x00"
+        recs = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 1, "S2C", char_list)]
+        hdr = VERIFIED_CLIENT | {"path": f"{home}/Games/SecretHero/PathOfExileSteam.exe"}
+        write_jsonl(f, recs, hdr)
+        res = check_capture.check_path(f)
+        self.assertTrue(any(st == "LEAK" and "capture header path: name" in t for st, t in res), res)
+        self.assertTrue(any(st == "LEAK" and "capture header path: this PC" in t for st, t in res), res)
+        quiet(scrub_capture.scrub_files, [f])
+        cleaned_path = scrub_capture.header(f)["path"]
+        self.assertNotIn("SecretHero", cleaned_path)
+        self.assertNotIn(home, cleaned_path)
+        res2 = check_capture.check_path(f)
+        self.assertFalse(any(st == "LEAK" for st, _ in res2), res2)
+
+    def test_relative_folder_and_missing_exe_gate(self):
+        d = Path(self.dir.name)
+        exe = self.install(d / "rel")
+        old_cwd = os.getcwd()
+        try:
+            os.chdir(Path(exe).parent)
+            got = client_version.game_exe(".")
+            self.assertTrue(os.path.dirname(got))
+            self.assertEqual(os.path.realpath(got), os.path.realpath(exe))
+        finally:
+            os.chdir(old_cwd)
+        sys.modules.setdefault("frida", types.ModuleType("frida"))
+        import run
+        with self.assertRaises(SystemExit):
+            run.gate(str(d / "does-not-exist.exe"))
+
+
+class Consent(unittest.TestCase):
+    """The risk warning: asked on the first run, only yes goes on and is kept, then never asked again."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        patch = unittest.mock.patch.dict(os.environ, {"LOCALAPPDATA": d.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+    def ask(self, answer):
+        out = io.StringIO()
+        consent.ensure(self.Tty(answer), out)
+        return out.getvalue()
+
+    def test_yes_stores_and_goes_on(self):
+        for yes in ("yes\n", " Y \n"):
+            consent.path().unlink(missing_ok=True)
+            out = self.ask(yes)
+            self.assertIn("may get your account banned", out)
+            self.assertIn("(yes/no)", out)
+            self.assertTrue(consent.accepted())
+            self.assertEqual(json.loads(consent.path().read_text(encoding="utf-8"))["warning_sha256"], consent.sha())
+
+    def test_no_exits(self):
+        for answer in ("no\n", "\n", "", "yeah\n", "ok\n"):   # anything but yes/y, an empty line, EOF
+            with self.assertRaises(SystemExit) as cm:
+                self.ask(answer)
+            self.assertTrue(cm.exception.code)   # nonzero
+            self.assertFalse(consent.path().exists())
+
+        # KeyboardInterrupt at the prompt exits cleanly without saving consent
+        class InterruptTty(self.Tty):
+            def readline(self, *a):
+                raise KeyboardInterrupt
+        with self.assertRaises(SystemExit) as cm:
+            consent.ensure(InterruptTty(), io.StringIO())
+        self.assertTrue(cm.exception.code)
+        self.assertFalse(consent.path().exists())
+
+    def test_second_run_doesnt_ask(self):
+        self.ask("y\n")
+        self.assertEqual(self.ask(""), "")   # nothing shown, nothing read
+        # a changed warning is asked again
+        with unittest.mock.patch.object(consent, "WARNING", consent.WARNING + " Changed."):
+            with self.assertRaises(SystemExit):
+                self.ask("")
+
+    def test_non_interactive_refused(self):
+        with self.assertRaises(SystemExit) as cm:
+            consent.ensure(io.StringIO("yes\n"), io.StringIO())   # piped: never auto-accepted, even a "yes"
+        self.assertIn("python consent.py", str(cm.exception.code))
+        self.assertFalse(consent.path().exists())
+        # run.py: refused before anything is detected, attached or written
+        records = Path(os.environ["LOCALAPPDATA"]) / "c.jsonl"
+        run = subprocess.run([sys.executable, str(SCRIPTS / "frida/run.py"), "no-such-process-x.exe", "--follow",
+                              "--records", str(records), str(SCRIPTS / "frida/record-all.js")],
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("has not been accepted yet", run.stderr)
+        self.assertNotIn("waiting", run.stdout)
+        self.assertFalse(records.exists())
+
+    def test_readme_warning_matches(self):   # one text: the README's WARNING block is the prompt's
+        readme = (SCRIPTS / "README.md").read_text(encoding="utf-8")
+        block = []
+        for line in readme.splitlines():
+            if line.startswith("> **WARNING.**") or (block and line.startswith("> ")):
+                block.append(line[2:])
+            elif block:
+                break
+        if not block:
+            self.skipTest("this README has no WARNING block")
+        text = " ".join(block).replace("**", "").replace("[Frida](https://frida.re)", "Frida")
+        self.assertEqual(" ".join(text.split()), consent.WARNING)
 
 
 class Recorder(unittest.TestCase):

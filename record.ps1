@@ -1,28 +1,10 @@
 # Capture recorder launcher (start with "Record capture.cmd"). Checks everything first, records the official client's
 # traffic into logs\capture-<time>.*, checks the capture while you play, and stops cleanly. N = next item (a new
-# part), C = check, S = stop. See README.md. -Exe <path to PathOfExileSteam.exe or PathOfExile.exe> skips the search.
-param([string]$Exe)
+# part), C = check, S = stop. See README.md. -Exe (or -Game) <the game's exe or its install folder>: the install to
+# record; without it, the game running now, else the only install found (several: you are asked to pick).
+param([Alias('Game')][string]$Exe)
 $ErrorActionPreference = 'Stop'
 $here = $PSScriptRoot
-
-# The game's exe: -Exe, else every Steam library (registry + libraryfolders.vdf), else the standalone install.
-function Find-GameExe {
-    $roots = @()
-    try { $roots += (Get-ItemProperty 'HKCU:\Software\Valve\Steam' -ErrorAction Stop).SteamPath } catch {}
-    foreach ($r in @($roots)) {
-        $vdf = Join-Path $r 'steamapps\libraryfolders.vdf'
-        if (Test-Path $vdf) {
-            $roots += Select-String -Path $vdf -Pattern '"path"\s+"([^"]+)"' | ForEach-Object { $_.Matches[0].Groups[1].Value -replace '\\\\', '\' }
-        }
-    }
-    $cands = @($roots | Where-Object { $_ } | ForEach-Object { Join-Path $_ 'steamapps\common\Path of Exile\PathOfExileSteam.exe' })
-    foreach ($pf in ${env:ProgramFiles(x86)}, $env:ProgramFiles) {
-        if ($pf) { $cands += Join-Path $pf 'Grinding Gear Games\Path of Exile\PathOfExile.exe' }
-    }
-    $cands | Where-Object { Test-Path $_ } | Select-Object -First 1
-}
-$exeDefault = if ($Exe) { $Exe } else { Find-GameExe }
-$procName = if ($exeDefault) { Split-Path $exeDefault -Leaf } else { 'PathOfExileSteam.exe' }
 $logs = Join-Path $here 'logs'
 $host.UI.RawUI.WindowTitle = 'Capture recorder'
 
@@ -50,10 +32,28 @@ if ($LASTEXITCODE -ne 0) {
 }
 Say '      OK' Green
 
+# The risk warning (README.md), asked once: only yes goes on (consent.py; run.py refuses until it was accepted)
+& { $ErrorActionPreference = 'Continue'; & python (Join-Path $here 'consent.py') }
+if ($LASTEXITCODE -ne 0) { Quit 'The risk was not accepted: nothing was recorded.' }
+
 Say '[2/4] Checking that the recorder fits this game version ...'
-$exe = $exeDefault
-while (-not $exe -or -not (Test-Path $exe)) {
-    $exe = (Read-Host "$procName not found at`n  $exe`nPaste its full path").Trim('" ')
+# The install to record (client_version.py --find): -Exe, else the game running now (the build that will be
+# recorded), else the only install in the Steam libraries / standalone folders. Several or none: the user picks.
+$running = @(Get-Process PathOfExileSteam, PathOfExile -ErrorAction SilentlyContinue | ForEach-Object { $_.Path } | Where-Object { $_ })
+$given = $Exe
+while ($true) {
+    $pickArgs = @('--find') + @($given | Where-Object { $_ }) + @(if (-not $given) { $running | ForEach-Object { '--running'; $_ } })
+    $found = @(Py (Join-Path $here 'client_version.py') @pickArgs)
+    if ($LASTEXITCODE -eq 0 -and $found) { $exe = $found[-1]; break }
+    $found | ForEach-Object { Say "      $_" Yellow }
+    $given = (Read-Host 'Paste the full path of the game exe (or its install folder) to record').Trim('" ')
+}
+Say "      Game: $exe"
+# only builds listed in verified-versions.json (README.md, 'Verified client versions'); run.py checks again
+$ver = @(Py (Join-Path $here 'client_version.py') $exe)
+if ($LASTEXITCODE -ne 0) {
+    $ver | ForEach-Object { Say "      $_" Yellow }
+    Quit 'This client build is newer than every verified build: the recorder only records verified builds (see above).'
 }
 $sigs = @(Py (Join-Path $here 'capture_sigs.py') $exe)
 $sigOk = $LASTEXITCODE -eq 0 -and @($sigs | Where-Object { $_ -match '1 match\(es\)' }).Count -eq 3 -and -not ($sigs -match 'UNKNOWN')
@@ -121,14 +121,15 @@ function Check($file = $cur) {
     $out = @(Py (Join-Path $here 'check_capture.py') $file)
     $code = $LASTEXITCODE
     Say ''
-    foreach ($l in $out) { Say "  $l" $(if ($l -match '^OK') { 'Green' } elseif ($l -match '^LEAK') { 'Red' } else { 'Yellow' }) }
+    foreach ($l in $out) { Say "  $l" $(if ($l -match '^OK') { 'Green' } elseif ($l -match '^(LEAK|UNVERIFIED)') { 'Red' } else { 'Yellow' }) }
     if ($code -eq 1) { Big 'A SECRET OR A NAME WAS RECORDED: press S, close the game, the files will be deleted' Red }
+    elseif ($code -eq 3) { Say '  This capture is not from a verified client build (UNVERIFIED above).' Red }
     elseif ($code -eq 0) { Say '  All checks passed.' Green }
     return $code
 }
 
 function Banner {
-    $done = @(1..($part - 1) | ForEach-Object { "$(PartText $_): $(@{0='OK';1='LEAK';2='OK (some WAIT)'}[[int]$results[$_]])" })
+    $done = @(1..($part - 1) | ForEach-Object { "$(PartText $_): $(@{0='OK';1='LEAK';2='OK (some WAIT)';3='UNVERIFIED'}[[int]$results[$_]])" })
     Big "RECORDING part $part. N = next item, C = check this part, S = stop." Green
     if ($done) { Say "Saved so far: $($done -join '; ')" Cyan }
 }
@@ -251,10 +252,10 @@ if ($sum -match '^Traceback') {   # the summary failed: say so, check the parts 
         if (-not (Test-Path $f)) { continue }
         if ($parts.Count -gt 1) { Say ''; Say "Check of $(PartText $k):" Cyan }
         $c = Check $f
-        if ($c -eq 1 -or ($c -eq 2 -and $code -eq 0)) { $code = $c }
+        if ($c -eq 1 -or ($c -eq 3 -and $code -ne 1) -or ($c -eq 2 -and $code -eq 0)) { $code = $c }
     }
 } else {
-    foreach ($l in $sum) { Say "  $l" $(if ($l -match 'LEAK|DIFFERS|NOT OK') { 'Red' } elseif ($l -match 'WAIT') { 'Yellow' } else { 'Gray' }) }
+    foreach ($l in $sum) { Say "  $l" $(if ($l -match 'LEAK|UNVERIFIED|DIFFERS|NOT OK') { 'Red' } elseif ($l -match 'WAIT') { 'Yellow' } else { 'Gray' }) }
     if ($code -eq 1) { Big 'A SECRET OR A NAME WAS RECORDED (see LEAK above)' Red }
     elseif ($code -eq 0) { Say '  All checks passed.' Green }
 }
@@ -265,6 +266,7 @@ if ($code -eq 1) {
         Say 'Deleted. Note which check said LEAK (see README.md, Limits).' Yellow
     }
 } else {
+    if ($code -eq 3) { Say 'This capture is not from a verified client build (UNVERIFIED above): do not use or share it.' Red }
     if ($code -eq 2) { Say 'Some checks never passed (see WAIT lines): the capture may be incomplete.' Yellow }
     Say ''
     Say "Done: capture $name in $logs" Green

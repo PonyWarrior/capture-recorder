@@ -1,0 +1,25 @@
+{
+ "about": "Client builds the recorder may record (README.md, \"Verified client versions\"). A build is its exe's sha256 and file_version (null: the exe has no version resource). redacted/scrubbed: the message ids the recorder and scrub_capture.py cover on that build.",
+ "verified": [
+  {
+   "game_version": "3.30.0e",
+   "exe": "PathOfExileSteam.exe",
+   "file_version": null,
+   "size": 79950680,
+   "link_time": "0x6b0cc6a3",
+   "sha256": "1569091b29105502f592e4c7f604065ee90aee0bc35f7ee34fb0ea5937b0f137",
+   "verified": "2026-12-11",
+   "redacted": {
+    "login C2S": "all",
+    "login S2C": ["0x0004", "0x0016"],
+    "instance C2S": ["0x000e", "0x000f"],
+    "instance S2C": ["0x0027"]
+   },
+   "scrubbed": {
+    "login S2C": ["0x0017"],
+    "instance C2S": ["0x0015", "0x02dd", "any id but 0x001b that starts with a text"],
+    "instance S2C": ["0x0017", "0x00ad", "0x00cf", "0x0150", "0x02cb"]
+   }
+  }
+ ]
+}
