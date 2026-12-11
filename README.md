@@ -138,7 +138,8 @@ client uses them:
 A layout that doesn't parse has its payload zeroed (fail-closed). The text files next to a capture get learned names,
 your home folder and Windows user name replaced. `check_capture.py` re-runs the scrubber as a dry run: anything it would
 still change, a chat record without `scrubbed`, or a learned name in a text file is a **LEAK**. A capture whose header
-names a build newer than every build in `verified-versions.json` and not listed is **UNVERIFIED** (exit code 3; a
+names a build newer than every build in `verified-versions.json` and not listed, a build without a link time, or
+build info that can't be read is **UNVERIFIED** (exit code 3; a
 LEAK still wins with 1). A capture without a header is from before the version check, so from a past build: OK.
 
 **Limits — check before sharing:**

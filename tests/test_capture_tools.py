@@ -836,6 +836,48 @@ class ClientVersion(unittest.TestCase):
                              "scrubbed"} <= set(e), e)
             self.assertIn("0x0017", e["scrubbed"]["login S2C"])
 
+    def test_cli_exit_codes(self):   # record.ps1 tells the user the cause by these codes
+        def run(*argv):
+            err = io.StringIO()
+            with unittest.mock.patch.object(sys, "argv", ["client_version.py", *map(str, argv)]), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                return client_version.main(), err.getvalue()
+        self.use(self.entry)
+        self.assertEqual(run(self.exe)[0], 0)
+        self.use(self.entry | {"sha256": "ab" * 32})
+        self.assertEqual(run(self.exe)[0], 1)
+        self.assertEqual(run(Path(self.dir.name) / "missing.exe")[0], 2)
+        f = Path(self.dir.name) / "verified-versions.json"
+        for text in (None, "{", '{"verified": [{}]}', '{"verified": {}}', '{"about": "x"}'):
+            f.unlink(missing_ok=True)
+            if text is not None:
+                f.write_text(text, encoding="utf-8")
+            code, err = run(self.exe)
+            self.assertEqual(code, 4, text)
+            self.assertIn("verified-versions.json", err, text)
+        # the checkers say NOLIST (exit 4) and still run the leak checks: a LEAK wins (exit 1)
+        import capture_summary
+        import run as run_py
+        ok = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True)]
+        for recs, code, line in ((ok, 4, "NOLIST verified-versions.json: "),
+                                 (ok + [rec(1, 1, "S2C", b"\x00\x16\xff")], 1, "LEAK ")):
+            d = Path(tempfile.mkdtemp(dir=self.dir.name))
+            cap = d / "capture-b.jsonl"
+            write_jsonl(cap, recs)
+            for argv, main in ((["check_capture.py", cap], check_capture.main),
+                               (["capture_summary.py", cap], capture_summary.main)):
+                out = io.StringIO()
+                with unittest.mock.patch.object(sys, "argv", list(map(str, argv))), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(main(), code, argv[0])
+                if argv[0] == "check_capture.py":
+                    self.assertIn(line, " ".join(out.getvalue().split()))
+        err = io.StringIO()
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(err):
+            run_py.gate(str(self.exe))
+        self.assertEqual(cm.exception.code, 4)
+        self.assertIn("verified-versions.json: ", err.getvalue())
+
     def test_verified_passes(self):
         build = client_version.check(self.exe, [self.entry])
         self.assertEqual(build["game_version"], "3.30.0e")
@@ -847,7 +889,9 @@ class ClientVersion(unittest.TestCase):
         with self.assertRaises(client_version.NotVerified) as cm:
             client_version.check(self.exe, [other])
         msg = str(cm.exception)
-        self.assertIn("client build not verified for recording (newer than every verified build): "
+        # the test exe isn't a PE file: no link time, so it can't count as a past build
+        self.assertIn("client build not verified for recording (no link time, so it can't be compared with the "
+                      "verified builds): "
                       f"{self.exe.name}, file version none, link time none, SHA-256 {self.sha}", msg)
         self.assertIn("3.30.0e: PathOfExileSteam.exe, file version none, link time none, SHA-256 " + "ab" * 32, msg)
         self.assertIn("Update the recorder or verify this version", msg)
@@ -1018,7 +1062,17 @@ class ClientVersion(unittest.TestCase):
                  (VERIFIED_CLIENT | {"sha256": "ef" * 32, "link_time": "0x6af26d5e"}, 0,
                   "OK client build not newer than verified 3.30.0e"),
                  (VERIFIED_CLIENT | {"sha256": "ef" * 32, "link_time": "0x6c000000"}, 3,
-                  "UNVERIFIED client build newer than every verified build")]
+                  "UNVERIFIED client build not verified (newer than every verified build)"),
+                 (VERIFIED_CLIENT | {"sha256": "ef" * 32, "link_time": None}, 3,
+                  "UNVERIFIED client build not verified (no link time, so it can't be compared"),
+                 ({"exe": "PathOfExileSteam.exe"}, 3, "UNVERIFIED client build not verified (invalid build info)"),
+                 # a past link time doesn't make a build without a SHA-256 valid
+                 (VERIFIED_CLIENT | {"sha256": None, "link_time": "0x6af26d5e"}, 3,
+                  "UNVERIFIED client build not verified (invalid build info)"),
+                 (VERIFIED_CLIENT | {"sha256": "", "link_time": "0x6af26d5e"}, 3,
+                  "UNVERIFIED client build not verified (invalid build info)"),
+                 (VERIFIED_CLIENT | {"sha256": " ", "link_time": "0x6af26d5e"}, 3,
+                  "UNVERIFIED client build not verified (invalid build info)")]
         for client, code, line in cases:
             write_jsonl(f, p1, client)
             run = subprocess.run([sys.executable, str(Path(check_capture.__file__)), str(f)], capture_output=True, text=True)
@@ -1033,8 +1087,16 @@ class ClientVersion(unittest.TestCase):
         e = VERIFIED_CLIENT | {"verified": "2026-12-11"}
         # TimeDateStamp == 0 (/Brepro / stripped header) or negative hex must never count as a past build
         for bad_lt in ("0x00000000", "0x0", "-0x1", "0x100000000"):
-            with self.assertRaises(client_version.NotVerified):
+            with self.assertRaises(client_version.NotVerified) as cm:
                 client_version.verify(VERIFIED_CLIENT | {"sha256": "ab" * 32, "link_time": bad_lt}, [e])
+            self.assertIn("(no link time, so it can't be compared with the verified builds)", str(cm.exception))
+            self.assertNotIn("newer than every", str(cm.exception))
+        # nothing to compare with: no verified build, or none with a link time
+        for entries in ([], [e | {"link_time": None}]):
+            with self.assertRaises(client_version.NotVerified) as cm:
+                client_version.verify(VERIFIED_CLIENT | {"sha256": "ab" * 32, "link_time": "0x10"}, entries)
+            self.assertIn("(no verified build has a link time to compare with)", str(cm.exception))
+            self.assertNotIn("newer than every", str(cm.exception))
         # identify() turns PE TimeDateStamp == 0 into link_time=None and always closes the PE handle
         closed = []
 

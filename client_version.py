@@ -1,8 +1,12 @@
 """Is this client build one the recorder was verified on? (verified-versions.json; README.md, "Verified client versions")
 
-    python client_version.py "<path>\\PathOfExileSteam.exe"     # prints the build; exit 1 if it is not verified
+    python client_version.py "<path>\\PathOfExileSteam.exe"     # prints the build if it is verified
     python client_version.py "<install folder>"                # the same, for the game exe in that folder
     python client_version.py --find [<exe or folder>] [--running <exe path>]...   # which exe to record (pick())
+
+Exit codes (record.ps1 relies on them): 0 verified (or, with --find, the exe was found), 1 not verified,
+2 the exe or install can't be found or read, 4 verified-versions.json can't be read or is malformed (BadList; run.py
+exits 4 for it too, check_capture.py reports NOLIST and still runs the leak checks).
 
 Which install: the exe or install folder the user gives, else the game process running now, else the only install
 found (Steam libraryfolders.vdf + appmanifest, standalone). Several and no way to tell: exit 2, the user picks.
@@ -71,8 +75,22 @@ def identify(exe):
     return dict(out)
 
 
+class BadList(Exception):   # verified-versions.json can't be read or is malformed: the recorder's file, not the exe
+    pass
+
+
 def load(path=None):
-    return json.loads(Path(path or VERIFIED).read_text(encoding="utf-8"))["verified"]
+    """The verified entries, else BadList "verified-versions.json: <why>"."""
+    p = Path(path or VERIFIED)
+    keys = ("game_version", "sha256", "verified")
+    try:
+        entries = json.loads(p.read_text(encoding="utf-8"))["verified"]
+        if not isinstance(entries, list) or not all(isinstance(e, dict) and all(isinstance(e.get(k), str) and e[k]
+                                                                                for k in keys) for e in entries):
+            raise ValueError(f"every entry of \"verified\" needs {', '.join(keys)}")
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise BadList(f"{p.name}: {exc}") from None
+    return entries
 
 
 def describe(b):
@@ -95,21 +113,41 @@ def link(b):
     return val if 0 < val <= 0xFFFFFFFF else None
 
 
+def valid(build):   # identify() always writes 64 hex digits: anything else is a damaged header
+    return isinstance(build, dict) and isinstance(build.get("sha256"), str) and bool(
+        re.fullmatch(r"[0-9a-fA-F]{64}", build["sha256"]))
+
+
+def newest(entries):
+    return max((e for e in entries if link(e) is not None), key=link, default=None)
+
+
+def why(build, entries=None):
+    """Why verify() refused a build that isn't listed: only a build with a SHA-256 and a link time can be compared,
+    and only with a verified build that has a link time."""
+    if not valid(build):
+        return "invalid build info"
+    if link(build) is None:
+        return "no link time, so it can't be compared with the verified builds"
+    if entries is not None and newest(entries) is None:
+        return "no verified build has a link time to compare with"
+    return "newer than every verified build"
+
+
 def verify(build, entries=None):
     """The entry that verifies this build (same SHA-256 and file version), else, for a build not newer than the newest
     verified one (PE link time: the official exe has no version resource), {"game_version": None, "not_newer_than":
     that entry's game version}: current and past builds count as verified, only newer ones need a check. Else
     NotVerified saying what was found and what is verified."""
     entries = load() if entries is None else entries
-    sha = build.get("sha256") if isinstance(build, dict) else None
-    if isinstance(sha, str) and sha:
+    top = newest(entries)
+    if valid(build):   # no SHA-256: invalid, even with a past link time
         for e in entries:
-            if e["sha256"].lower() == sha.lower() and e.get("file_version") == build.get("file_version"):
+            if e["sha256"].lower() == build["sha256"].lower() and e.get("file_version") == build.get("file_version"):
                 return e
-    newest = max((e for e in entries if link(e) is not None), key=link, default=None)
-    if newest and link(build) is not None and link(build) <= link(newest):
-        return {"game_version": None, "not_newer_than": newest["game_version"]}
-    lines = [f"client build not verified for recording (newer than every verified build): {describe(build)}",
+        if top and link(build) is not None and link(build) <= link(top):
+            return {"game_version": None, "not_newer_than": top["game_version"]}
+    lines = [f"client build not verified for recording ({why(build, entries)}): {describe(build)}",
              "verified builds:"]
     lines += [f"  {e['game_version']}: {describe(e)} (verified {e['verified']})" for e in entries] or ["  none"]
     lines.append(HINT[0].upper() + HINT[1:] + ".")
@@ -215,12 +253,17 @@ def main():
         print(exe)
         return 0
     try:
-        print(json.dumps(check(exe) | {"path": exe}, indent=1))
+        entries = load()
+    except BadList as exc:
+        print(exc, file=sys.stderr)
+        return 4
+    try:
+        print(json.dumps(check(exe, entries) | {"path": exe}, indent=1))
     except NotVerified as exc:
         print(json.dumps(identify(exe) | {"path": exe}, indent=1))   # the fields a new entry needs (README)
         print(exc, file=sys.stderr)
         return 1
-    except OSError as exc:
+    except Exception as exc:   # the exe couldn't be read (OSError, a broken PE): fails closed
         print(f"{exe}: {exc}", file=sys.stderr)
         return 2
     return 0
