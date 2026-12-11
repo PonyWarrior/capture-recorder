@@ -7,7 +7,7 @@ The launcher writes everything to `logs\` next to the scripts, named after the s
 |---|---|---|
 | `capture-<time>.jsonl` | `run.py` | part 1 of the records: one JSON object per line (below) |
 | `capture-<time>-part<k>.jsonl` | `run.py` | part k, after each N (`--rotate-file`). An empty last part is removed |
-| `capture-<time>.log` | `run.py` | the runner's status lines: waiting, attached (with `t0`), the script's messages, `rotated`, detached, errors |
+| `capture-<time>.log` | `run.py` | the runner's status lines: `loaded`, `attached`, the script's messages (including `t0` in `recorder`), `rotated`, `detached`, errors |
 | `capture-<time>.out.txt`, `.err.txt` | the launcher | run.py's console output and errors (look here when the recorder didn't start) |
 | `capture-<time>.parts.txt` | the launcher | one line per finished part: `part <k>`, its file, your label |
 | `capture-<time>.timeline.txt` | `capture_decode.py` | every message in order: time, connection (`l` login, `i` instance, `?` unknown), direction, id, length, the first payload bytes |

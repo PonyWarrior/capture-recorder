@@ -84,8 +84,9 @@ The checks can only find what the scrubber knows about. Read the
    plain text, or inside the `hex` payloads as UTF-8 or UTF-16LE bytes. This prints where a name is still found:
 
    ```
-   python -c "import sys; n, f = sys.argv[1], open(sys.argv[2], encoding='utf-8').read().lower(); print([k for k, v in (('text', n.lower()), ('UTF-8 hex', n.encode().hex()), ('UTF-16LE hex', n.encode('utf-16-le').hex())) if v in f] or 'not found')" YourName logs\capture-<time>.jsonl
+   python -c "import sys; n, f = sys.argv[1], open(sys.argv[2], encoding='utf-8', errors='replace').read().lower(); print([k for k, v in (('text', n.lower()), ('UTF-8 hex', n.encode().hex()), ('UTF-16LE hex', n.encode('utf-16-le').hex()), ('UTF-16BE hex', n.encode('utf-16-be').hex())) if v in f] or 'not found')" YourName logs\capture-<time>.jsonl
    ```
 
-   Run it for each name, on each `.jsonl` part and on the `.log`, `.timeline.txt` and `.summary.txt` files.
+   Run it for each name, on each `.jsonl` part and on the sibling text files (`.log`, `.timeline.txt`, `.summary.txt`,
+   `.session.txt`, `.summary.json`, `.parts.txt`).
 3. Share only the files you need. Never share `obs.json`, and check videos separately: the recorder doesn't touch them.
