@@ -813,6 +813,49 @@ class Summary(unittest.TestCase):
             self.assertFalse([x for x in check_capture.check_path(Path(f"{base}.jsonl")) if x[0] == "LEAK"])
 
 
+    def test_zone_and_marker_edges(self):
+        import capture_summary
+
+        def area(inst, h, level):
+            return (b"\x00\x1d" + inst.to_bytes(4, "big") + h.to_bytes(2, "big") + w("Standard") + b"\x00\x00\x00\x01"
+                    + b"\x01\x05\x00\x13" + b"\x48\x05\x00" + bytes([level]) + b"\x00\x3c\x00\x00")
+
+        def at(ms):
+            return f"2026-12-09T10:00:{ms // 1000:02d}.{ms % 1000:03d}Z"
+
+        # a reused connection id (recorder: a stream reused, tests/test-record-all.js): two zones on conn 2;
+        # seq 6 has an earlier t than seq 5 (t is not ordered across connections)
+        recs = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 2, "C2S", b"\x00\x0f", kept=True),
+                rec(2, 2, "S2C", area(7, 0x88ce, 0)), rec(3, 2, "S2C", b"\x12\x34"),
+                rec(4, 2, "C2S", b"\x00\x0f", kept=True), rec(5, 2, "S2C", area(9, 0x02e1, 83)),
+                dict(rec(6, 4, "S2C", b"\x12\x34"), t=3)]
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "capture-e"
+            write_jsonl(Path(f"{base}.jsonl"), recs)
+            log = [{"attached": 1, "time": at(0)}, {"type": "send", "payload": {"type": "recorder", "t0": at(0)}}]
+            Path(f"{base}.log").write_text("".join(json.dumps(x) + "\n" for x in log), encoding="utf-8")
+            # marker 1 with a later label line; a time without UTC offset; NaN, a string, a bool and a list are not markers
+            Path(f"{base}.markers.txt").write_text(
+                json.dumps({"marker": 1, "time": at(4), "label": ""}) + "\n"
+                + json.dumps({"marker": 2, "time": "2026-12-09T10:00:00.002", "label": 5}) + "\n"
+                + '{"marker": NaN, "time": "2026-12-09T10:00:00.001Z"}\n{"marker": "x"}\n{"marker": true}\n{"marker": [1]}\n'
+                + json.dumps({"marker": 1, "label": "boss"}) + "\n", encoding="utf-8")
+            Path(f"{base}.obs.txt").write_text(json.dumps({"obs": "start", "record_start": "2026-12-09T09:59:58"}) + "\n",
+                                               encoding="utf-8")
+            sm, text = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual([(x["conn"], x["area_hash"], x["first_seq"], x["last_seq"], x["messages"], x["video"])
+                              for x in sm["zones"]], [(2, "0x88ce", 2, 3, 2, None), (2, "0x02e1", 5, 5, 1, None)])
+            self.assertEqual([(m["marker"], m["label"], m["t"], m["seq"]) for m in sm["markers"]],
+                             [(1, "boss", 4, 4), (2, "5", None, None)])
+            self.assertEqual(sm["zones"][0]["markers"], [])   # marker 1 (t 4) is after zone 1's last record (t 3)
+            json.loads(Path(f"{base}.summary.json").read_text(encoding="utf-8"),
+                       parse_constant=lambda c: self.fail(f"{c} in summary.json"))
+            # the latest record at or before a marker is chosen by t, not by file order
+            Path(f"{base}.markers.txt").write_text(json.dumps({"marker": 1, "time": at(3)}) + "\n", encoding="utf-8")
+            sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual((sm["markers"][0]["seq"], sm["markers"][0]["part"]), (6, 1))
+
+
 class Scripts(unittest.TestCase):
     def test_compile(self):
         import py_compile

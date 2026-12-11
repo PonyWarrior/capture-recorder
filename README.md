@@ -212,11 +212,12 @@ when the video started (the session summary gives each zone's and marker's video
 
 ## Zone index and markers
 
-At S the session summary lists every zone visit (each instance connection that got the area message S2C 0x001d),
-in time order: area hash (the WorldAreas `HASH16`; the summary has no area names, map them with your own copy of
+At S the session summary lists every zone visit (each area message S2C 0x001d on an instance connection), in time
+order: area hash (the WorldAreas `HASH16`; the summary has no area names, map them with your own copy of
 the game data), area level (0 = the area's own level), connection, the part and `seq` range, `t` range, message
 count, wall-clock and video time, and the markers made in it. Each marker (`capture-<t>.markers.txt`: number, UTC
-time, label) gets the last record at or before it (part, `seq`, `t`) and its video time. Labels are scrubbed and
+time; saved at the key press, the label you type after it as a second line) gets the latest record at or before it
+(part, `seq`, `t`) and its video time. Labels are scrubbed and
 checked like the other text files: don't type names into them. A marker's time is when the launcher reads the M key:
 within about 0.3 s of the press, or when a running C check or N ends if you press M during one.
 

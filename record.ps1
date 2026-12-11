@@ -134,14 +134,18 @@ function Check($file = $cur) {
 }
 
 # M: a numbered marker at this moment (time taken when the loop reads the key: within ~0.3 s, or after a running C/N), an OBS chapter, then an optional label.
+# The marker is saved first, so closing the window at the label prompt keeps it; the label comes as a second line.
 # capture_summary.py places each in its part, record and zone.
 $markerN = 0
 function Marker {
     $script:markerN++
+    $n = $script:markerN
     $time = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
-    if ($obs) { Py (Join-Path $here 'obs_sync.py') $p marker "marker $script:markerN" | ForEach-Object { Say "  $_" } }
-    $label = (Read-Host "Marker $script:markerN at $time. Short label (Enter = none)").Trim()
-    Add-Content "$p.markers.txt" -Encoding utf8 (@{ marker = $script:markerN; time = $time; label = $label } | ConvertTo-Json -Compress)
+    Add-Content "$p.markers.txt" -Encoding utf8 (@{ marker = $n; time = $time; label = '' } | ConvertTo-Json -Compress)
+    if ($obs) { Py (Join-Path $here 'obs_sync.py') $p marker "marker $n" | ForEach-Object { Say "  $_" } }
+    # "$(...)": Read-Host gives $null when the input is closed
+    $label = "$(Read-Host "Marker $n at $time. Short label (Enter = none; S and N wait until Enter)")".Trim()
+    if ($label) { Add-Content "$p.markers.txt" -Encoding utf8 (@{ marker = $n; label = $label } | ConvertTo-Json -Compress) }
     Say "Marker $script:markerN saved. Recording part $part ... (M = marker, N = next item, C = check, S = stop)" Green
 }
 

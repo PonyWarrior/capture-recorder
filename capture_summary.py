@@ -13,6 +13,7 @@ part 1 (a LEAK there makes the session's check LEAK, `summary_check` lists it).
 Prints the session text and exits with check_capture.py's worst code (1 LEAK, 4 NOLIST, 3 UNVERIFIED, 2 WAIT, 0 OK).
 """
 import argparse
+import bisect
 import collections
 import datetime
 import json
@@ -53,12 +54,12 @@ def at(t0, ms):
 
 
 def ms_since(t0, iso):
-    """ISO UTC time - t0 (ISO UTC) in ms, as the records' t; None if either is missing."""
+    """ISO UTC time - t0 (ISO UTC) in ms, as the records' t; None if either is missing or has no UTC offset."""
     try:
         a, b = (datetime.datetime.fromisoformat(x.replace("Z", "+00:00")) for x in (t0, iso))
-    except (AttributeError, ValueError):
+        return round((b - a).total_seconds() * 1000)
+    except (AttributeError, TypeError, ValueError):   # TypeError: one of them has no offset
         return None
-    return round((b - a).total_seconds() * 1000)
 
 
 def area(b):
@@ -83,8 +84,9 @@ def video_time(obs, ms, t0):
 
 
 def markers(base, t0):
-    """record.ps1's M key: <base>.markers.txt, one JSON line each ({"marker": n, "time": ISO UTC, "label": ...})."""
-    out = []
+    """record.ps1's M key: <base>.markers.txt, one JSON line each ({"marker": n, "time": ISO UTC, "label": ...}),
+    written at the key press; a label typed after it comes as a later line {"marker": n, "label": ...} (no time)."""
+    out, by_n = [], {}
     try:
         text = Path(base + ".markers.txt").read_text(encoding="utf-8-sig", errors="replace")   # PowerShell 5 BOM
     except FileNotFoundError:
@@ -94,9 +96,16 @@ def markers(base, t0):
             m = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(m, dict) and "marker" in m:
-            out.append({"marker": m["marker"], "label": m.get("label") or "", "time": m.get("time"),
-                        "t": ms_since(t0, m.get("time")), "part": None, "seq": None})
+        if not isinstance(m, dict) or type(m.get("marker")) is not int:   # not bool, NaN or a list
+            continue
+        label = m.get("label")
+        label = label if isinstance(label, str) else "" if label is None else str(label)
+        if "time" not in m and m["marker"] in by_n:
+            by_n[m["marker"]]["label"] = label
+            continue
+        by_n[m["marker"]] = {"marker": m["marker"], "label": label, "time": m.get("time"),
+                             "t": ms_since(t0, m.get("time")), "part": None, "seq": None}
+        out.append(by_n[m["marker"]])
     return out
 
 
@@ -167,7 +176,9 @@ def summarize(first, exe=None, scrub=None):
     s = scrub_capture.Scrubber()   # connection kinds only (the records are already scrubbed)
     t0 = rec.get("t0")
     marks = markers(base, t0)
-    out_parts, zones, visits = [], [], {}   # visits: instance connection -> its zone (the index below)
+    out_parts, zones, visits, cur = [], [], {}, {}   # visits: (conn, seq of its 0x001d) -> zone; cur: conn -> zone
+    mt = sorted({m["t"] for m in marks if m["t"] is not None})
+    latest = {}   # k -> the latest (t, seq, part) record with mt[k-1] < t <= mt[k]
     for i, p in enumerate(parts):
         by_dir, by_id = collections.Counter(), {"C2S": collections.Counter(), "S2C": collections.Counter()}
         for r in scrub_capture.records(p):
@@ -177,16 +188,21 @@ def summarize(first, exe=None, scrub=None):
             by_id[r["dir"]][f"{kind} {mid}"] += 1
             if r["dir"] == "S2C" and mid == "0x0027" and kind == "instance":
                 zones.append({"part": i + 1, "seq": r["seq"], "t": r["t"], "time": at(t0, r["t"])})
-            v = visits.get(r["conn"])
-            if v is None and kind == "instance" and r["dir"] == "S2C" and mid == "0x001d":
-                v = visits[r["conn"]] = {"conn": r["conn"], **(area(bytes.fromhex(r["hex"])) or {}), "part": i + 1,
-                                         "first_seq": r["seq"], "t_start": r["t"], "messages": 0}
+            # each instance S2C 0x001d starts a zone, also on a connection id the recorder reused
+            if kind == "instance" and r["dir"] == "S2C" and mid == "0x001d":
+                v = cur[r["conn"]] = visits[(r["conn"], r["seq"])] = {
+                    "conn": r["conn"], **(area(bytes.fromhex(r["hex"])) or {}), "part": i + 1,
+                    "first_seq": r["seq"], "t_start": r["t"], "messages": 0}
+            elif r["dir"] == "C2S" and mid == "0x000f":   # a new instance opener: no zone until its 0x001d
+                v = cur.pop(r["conn"], None) and None
+            else:
+                v = cur.get(r["conn"])
             if v is not None:
                 v.update(last_part=i + 1, last_seq=r["seq"], t_end=r["t"])
                 v["messages"] += 1
-            for m in marks:   # the last record at or before the marker
-                if m["t"] is not None and r["t"] <= m["t"]:
-                    m.update(part=i + 1, seq=r["seq"])
+            k = bisect.bisect_left(mt, r["t"])
+            if k < len(mt) and (k not in latest or (r["t"], r["seq"]) > latest[k][:2]):
+                latest[k] = (r["t"], r["seq"], i + 1)
         res = check_capture.check_path(p)
         part = {"part": i + 1, "file": p.name, "label": labels.get(p.name, ""), "messages": sum(by_dir.values()),
                 "by_direction": dict(by_dir), "by_id": {d: dict(sorted(c.items())) for d, c in by_id.items()},
@@ -195,6 +211,12 @@ def summarize(first, exe=None, scrub=None):
         if drop is not None:
             part["sampled_out"] = drop
         out_parts.append(part)
+    for m in marks:   # the latest record (by t, then seq) at or before the marker
+        if m["t"] is not None:
+            k = bisect.bisect_left(mt, m["t"])
+            hit = next((latest[j] for j in range(k, -1, -1) if j in latest), None)
+            if hit:
+                m.update(part=hit[2], seq=hit[1])
     summary = {
         "capture": Path(base).name,
         "mode": f"samples {attached['samples']}" if attached.get("samples") else "full",
