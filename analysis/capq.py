@@ -216,21 +216,23 @@ class Session:
         else:
             if re.search(r"[/\\]|\.\.", name): raise SystemExit(f"session {name!r}: a name, or a path to its .jsonl")
             self.logs = CFG['logs']
-        if m := re.fullmatch(r'(.+)-part\d+', name):   # a later part: load its whole session
+        if m := re.fullmatch(r'(.+)-part[0-9]+', name):   # a later part: load its whole session
             print(f"capq: {name} is a part of {m[1]}: loading the whole session", file=sys.stderr); name = m[1]
         self.name = name if path or name.startswith('capture-') else 'capture-' + name   # a path keeps its name (cap.jsonl)
         base = os.path.join(self.logs, self.name)
         ext = next((e for e in (ext, '.jsonl') if os.path.exists(base + e)), ext)   # a part's case may differ
         if not os.path.exists(base + ext): raise SystemExit(f"no {base}{ext}")
-        # as scrub_capture.session_parts, but the name's case as the file system matches it (Windows: CAP.jsonl finds
-        # cap-part2.jsonl) and any case of .jsonl
-        rx = re.compile(re.escape(self.name) + r'-part(\d+)\.(?i:jsonl)', re.I if os.path.normcase('A') == 'a' else 0)
+        # as scrub_capture.session_parts, but the name's case as the file system matches it (Windows, macOS: CAP.jsonl
+        # finds cap-part2.jsonl) and any case of .jsonl
+        ci = os.path.exists(os.path.join(self.logs, os.path.basename(base + ext).swapcase()))
+        rx = re.compile(re.escape(self.name) + r'-part([0-9]+)\.(?i:jsonl)', re.ASCII | (re.I if ci else 0))
         more = {}
         for f in sorted(os.listdir(self.logs), key=lambda f: (len(f), f)):   # -part3 before -part03
             if not (m := rx.fullmatch(f)): continue
             k = int(m[1])
-            if k == 1 or k in more:   # part 1 is the .jsonl without a number; -part02 after -part2
-                print(f"capq: {f} skipped (part {k} is {os.path.basename(more.get(k, base + ext))})", file=sys.stderr)
+            if k < 2 or k in more:   # part 1 is the .jsonl without a number; -part02 after -part2
+                why = f"part {k} is {os.path.basename(more.get(k, base + ext))}" if k else "parts count from 1"
+                print(f"capq: {f} skipped ({why})", file=sys.stderr)
             else:
                 more[k] = os.path.join(self.logs, f)
         self.parts = [(1, base + ext)] + sorted(more.items())   # (part number as recorded, path)
@@ -269,11 +271,11 @@ def load(parts):
     """(records, complete): records of all (part number, path) as (part, seq, t s, s2c, conn, id, bytes, nz); lines
     without bytes (headers) are skipped, unreadable ones counted; complete is False if a part could not be opened.
     nz: not for zones, as the session summary: a login connection's record (the kind is decided at the connection's
-    first C2S record, as scrub_capture.Scrubber._kind) or a t that is not a whole number of ms."""
+    first C2S record, as scrub_capture.Scrubber._kind), or t, seq or conn not an int below 2**53."""
     out, bad, complete, kind = [], 0, True, {}
     for part, f in parts:
         try:
-            with open(f, encoding='utf-8', errors='replace') as lines:
+            with open(f, encoding='utf-8-sig', errors='replace') as lines:   # a part saved again by PowerShell 5: BOM
                 for line in lines:
                     try:   # e.g. the last line, cut off when the recorder died, or one damaged record
                         r = json.loads(line)
@@ -286,9 +288,10 @@ def load(parts):
                             kind[cn] = OPENERS.get(mid) if r.get('framed') == ('send' if mid == 0x000f else 'flush') else None
                         seq, t = r['seq'], r['t']
                         if not (type(seq) is int and type(cn) is int and type(t) in (int, float) and d in ('S2C', 'C2S')
-                                and abs(t) < 1e15 and math.isfinite(t)):   # not bool, null, NaN or a huge number
+                                and math.isfinite(t)):   # not bool, null or NaN; an int past float range: OverflowError
                             raise TypeError
-                        out.append((part, seq, t / 1000, d == 'S2C', cn, mid, b, kind.get(cn) == 'login' or type(t) is not int))
+                        nz = kind.get(cn) == 'login' or not all(type(x) is int and abs(x) < 2 ** 53 for x in (t, seq, cn))
+                        out.append((part, seq, t / 1000, d == 'S2C', cn, mid, b, nz))
                     except (ValueError, KeyError, TypeError, OverflowError, RecursionError): bad += 1
         except OSError as e:
             print(f"capq: part {part} unreadable, skipped ({e})", file=sys.stderr); complete = False
@@ -303,7 +306,8 @@ def video_offset(base):
         sm = read_json(base + '.summary.json')
         rs = next(o['record_start'] for o in sm.get('obs', []) if o.get('obs') == 'start' and o.get('record_start'))
         p = lambda s: datetime.datetime.fromisoformat(s.replace('Z', '+00:00'))
-        return (p(sm['recorder']['t0']) - p(rs)).total_seconds()
+        off = (p(sm['recorder']['t0']) - p(rs)).total_seconds()
+        return off if abs(off) <= 86400 else None   # OBS started a day away from the recorder: damaged, as the summary
     except (OSError, StopIteration, KeyError, ValueError, AttributeError, TypeError, RecursionError):
         return None
 
@@ -362,13 +366,17 @@ def opt(args, key, default=None, conv=float):
     if i + 1 == len(args): raise SystemExit(f"{key} needs a value")
     try: v = conv(args[i + 1])
     except ValueError: raise SystemExit(f"{key}: bad value {args[i + 1]!r}")
-    del args[i:i + 2]; return v
+    del args[i:i + 2]
+    if key in args: raise SystemExit(f"{key} given twice")
+    return v
 
 
 def flag(args, key):
     """Removes key from args; True if it was there."""
     if key not in args: return False
-    args.remove(key); return True
+    args.remove(key)
+    if key in args: raise SystemExit(f"{key} given twice")
+    return True
 
 
 USAGE = {'zones': (0, 0), 'ents': (0, 1), 'win': (2, 2), 'ids': (0, 0), 'find': (1, 1)}

@@ -55,6 +55,12 @@ class Decoders(unittest.TestCase):
             r = decoders.decode(key.startswith("S2C"), msg(int(key.split()[1], 16), b''))
             self.assertIn("error", r, key)
 
+    def test_message_file_names_the_decoders(self):   # the "decoder" fields are documentation: they must not drift
+        with open(os.path.join(os.path.dirname(os.path.abspath(capq.__file__)), "messages-3.30.json"), encoding="utf-8") as f:
+            k = json.load(f)
+        self.assertEqual({m: v["decoder"] for m, v in k.items() if isinstance(v, dict) and "decoder" in v},
+                         {m: f.__name__ for m, f in decoders.DECODERS.items()})
+
     def test_area_info(self):
         a = decoders.area_info(area_msg(7, 0x1234, 0))
         self.assertEqual((a["instance"], a["area_hash"], a["league"], a["level"]), (7, 0x1234, "Test", 0))
@@ -202,7 +208,7 @@ class Session(unittest.TestCase):
             f.write('{"seq": 10, "t": 60')   # cut off mid-write
         with contextlib.redirect_stderr(io.StringIO()) as err:
             out = self.run_cli("zones")
-        self.assertIn("3 part(s), 10 records", out); self.assertIn("12 unreadable line", err.getvalue())
+        self.assertIn("3 part(s), 11 records", out); self.assertIn("11 unreadable line", err.getvalue())   # t 1e300: kept, no zone
         out = self.run_cli("win", "5", "7", "--conn", "4")
         self.assertIn("0x02cb", out); self.assertIn("0x????", out); self.assertNotIn("0x-001", out)   # short records
         self.assertIn("0x????", self.run_cli("ids", "--conn", "4"))
@@ -222,6 +228,9 @@ class Session(unittest.TestCase):
             json.dump({"recorder": {"t0": "2000-01-01T00:00:10Z"}, "obs": [{"obs": "stop", "record_start": "2000-01-01T00:00:01Z"}, {"obs": "start", "record_start": "2000-01-01T00:00:12Z"}]}, f)
         out = self.run_cli("zones").splitlines()   # OBS started 2 s after the recorder: no negative video times
         self.assertIn("video --:--", out[1]); self.assertIn("video 00:03.000", out[2])
+        with open(os.path.join(logs, "capture-20000101-000000.summary.json"), "w", encoding="utf-8") as f:
+            json.dump({"recorder": {"t0": "2000-01-03T00:00:10Z"}, "obs": [{"obs": "start", "record_start": "2000-01-01T00:00:00Z"}]}, f)
+        self.assertIn("video offset None", self.run_cli("zones"))   # OBS started two days earlier: damaged, as the summary
 
     def test_missing_part_and_bad_config(self):
         logs = self.args[1]
@@ -229,14 +238,15 @@ class Session(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             out = self.run_cli("zones")
         self.assertIn("part(s) 2 missing", err.getvalue()); self.assertIn("conn   3 part 3", out)   # its real number
-        for odd in ("-part1", "-part02", "-part03", "-part99999999999"):   # part1 is the base file; 02 is part 2 as in the summary
+        odds = ("-part0", "-part1", "-part02", "-part03", "-part99999999999", "-part\u0662")   # \u0662: an Arabic-Indic 2, no part
+        for odd in odds:   # part1 is the base file; 02 is part 2 as in the summary
             open(os.path.join(logs, f"capture-20000101-000000{odd}.jsonl"), "w").close()
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertIn("4 part(s), 7 records", self.run_cli("zones"))
         self.assertIn("part(s) 4-99999999998 missing", err.getvalue())
-        self.assertIn("-part1.jsonl skipped (part 1 is", err.getvalue())
+        self.assertIn("-part1.jsonl skipped (part 1 is", err.getvalue()); self.assertIn("-part0.jsonl skipped (parts count from 1)", err.getvalue())
         self.assertRegex(err.getvalue(), r"-part03\.jsonl skipped \(part 3 is capture-20000101-000000-part3\.jsonl\)")
-        for odd in ("-part1", "-part02", "-part03", "-part99999999999"): os.remove(os.path.join(logs, f"capture-20000101-000000{odd}.jsonl"))
+        for odd in odds: os.remove(os.path.join(logs, f"capture-20000101-000000{odd}.jsonl"))
         os.remove(os.path.join(self.cache, "session-capture-20000101-000000.bin"))   # else the cached records are used
         real = open
         def deny(f, *a, **k):
@@ -319,10 +329,14 @@ class Session(unittest.TestCase):
                                                      (22, 30300, S, msg(0x02cd, struct.pack('>I', 0x12)), None)], 19):
                 f.write(json.dumps({"seq": seq, "t": t, "dir": d_, "conn": cn, "len": len(b), "hex": b.hex(),
                                     **({"framed": fr} if fr else {})}) + "\n")
+            # as the summary: a t of 10**15 ms is still a zone (below 2**53), a seq past 2**53 is none
+            for seq, t, cn in ((28, 10 ** 15, 23), (2 ** 53 + 1, 31000, 24)):
+                b = area_msg(cn, 0x5678, 81)
+                f.write(json.dumps({"seq": seq, "t": t, "dir": S, "conn": cn, "len": len(b), "hex": b.hex()}) + "\n")
         with contextlib.redirect_stderr(io.StringIO()):
             out = self.run_cli("zones").splitlines()[1:]
         got = [(int(x.split()[2]), x.split(" area ")[1][:6]) for x in out]
-        self.assertEqual(got, [(2, "0x1234"), (3, "0x5678"), (5, "0x1234"), (5, "0x5678"), (5, "0x5678"), (8, "0x1234"), (9, "0x5678"), (21, "0x5678"), (22, "0x1234")])
+        self.assertEqual(got, [(2, "0x1234"), (3, "0x5678"), (5, "0x1234"), (5, "0x5678"), (5, "0x5678"), (8, "0x1234"), (9, "0x5678"), (21, "0x5678"), (22, "0x1234"), (23, "0x5678")])
         self.assertIn("lvl ? msgs 1", out[4]); self.assertIn("lvl 77", out[7])
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertIn("30.300", self.run_cli("ents", "--zone", "9"))   # removed, not ended at the 30.2005 opener
@@ -339,7 +353,7 @@ class Session(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             sm = capture_summary.summarize(os.path.join(logs, "capture-20000101-000000.jsonl"))
         self.assertEqual([(z["conn"], z.get("area_hash")) for z in sm["zones"]], [(c, f"0x{h[2:]}") for c, h in got])
-        self.assertEqual(sm["zones"][-2]["level"], 77)
+        self.assertEqual(sm["zones"][-3]["level"], 77)
 
     def test_odd_inputs(self):
         logs = self.args[1]
@@ -358,7 +372,7 @@ class Session(unittest.TestCase):
                 h.write(json.dumps({"seq": seq, "t": seq, "dir": "S2C", "conn": 3, "len": 2, "hex": "02c7"}) + "\n")
         with contextlib.redirect_stderr(io.StringIO()):
             self.assertIn("cap: 2 part(s), 2 records", capq_out(lambda: capq.main([os.path.join(logs, "cap.jsonl"), "zones", *self.args])))
-            if os.path.normcase("A") == "a":   # a file system that ignores case: CAP.jsonl is cap.jsonl, with its parts
+            if os.path.exists(os.path.join(logs, "CAP.jsonl")):   # a file system that ignores case: CAP.jsonl is cap.jsonl, with its parts
                 self.assertIn("2 part(s), 2 records", capq_out(lambda: capq.main([os.path.join(logs, "CAP.jsonl"), "zones", *self.args])))
         # a session named names.jsonl: its record cache is not the names table (built once, not every run)
         for s in ("names.jsonl", "names.summary.json"):
@@ -388,8 +402,15 @@ class Session(unittest.TestCase):
         with unittest.mock.patch.object(capq.sys, "stdout", cp), unittest.mock.patch.object(capq, "areas", lambda: {0x1234: ("T", "Caf\u00e9\u4e2d", 1)}):
             self.assertEqual(capq.main(["20000101-000000", "zones", *self.args]), 0)
         cp.flush(); self.assertIn(b"Caf\xe9\\u4e2d", cp.buffer.getvalue())
-        with self.assertRaises(SystemExit):
-            capq.main(["20000101-000000", "zones", "--zone", "1", *self.args])
+        for argv in (["zones", "--zone", "1"], ["ents", "--all", "--all"], ["ids", "--zone", "1", "--zone", "2"]):   # twice: said
+            with self.assertRaises(SystemExit):
+                capq.main(["20000101-000000", *argv, *self.args])
+        b = area_msg(3, 0x5678, 81)   # a part saved again by PowerShell 5 starts with a BOM: its first record still counts
+        with open(os.path.join(logs, "capture-20000101-000000-part3.jsonl"), "w", encoding="utf-8-sig") as f:
+            f.write(json.dumps({"seq": 7, "t": 6000, "dir": "S2C", "conn": 3, "len": len(b), "hex": b.hex()}) + "\n")
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIn("conn   3 part 3", self.run_cli("zones"))
+        self.assertNotIn("unreadable", err.getvalue())
         with unittest.mock.patch.object(capq, "read_json", side_effect=json.JSONDecodeError("trailing comma", "{,}", 1)), \
                 contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertIn("0x02cb", self.run_cli("ids"))
