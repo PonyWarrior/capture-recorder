@@ -180,7 +180,9 @@ class Records:
         if empty:   # nothing recorded (e.g. the attach failed): don't block a rerun with the same name
             os.remove(self.parts.pop())
         if self.scrubber and self.parts:
-            scrub_capture.scrub_files(self.parts, self.scrubber)   # names learned in part 3 reach part 1
+            # names learned in part 3 reach part 1; not .markers.txt: record.ps1 may still append to it, and scrubs it
+            # after the game has closed
+            scrub_capture.scrub_files(self.parts, self.scrubber, skip=(".markers.txt",))
 
     def discard(self):   # no attach happened: leave no empty records file to block the rerun
         self.file.close()

@@ -36,8 +36,9 @@ NAME_RUN = re.compile(rb"[A-Za-z0-9_#]{3,}")        # where a learned name can b
 U16_NAME = re.compile(rb"(?:[A-Za-z0-9_]\x00){3,32}")
 HEX_RUN = re.compile(rb"[0-9a-fA-F]{32,}")
 SIBLINGS = (".log", ".out.txt", ".err.txt", ".timeline.txt", ".summary.txt", ".parts.txt",
-            ".summary.json", ".session.txt", ".obs.txt")
+            ".summary.json", ".session.txt", ".obs.txt", ".markers.txt")
 LOCAL = (".summary.json", ".session.txt", ".obs.txt")   # written by our tools: no home folder or user name allowed
+ISO_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z")
 
 
 def local_identity():
@@ -386,6 +387,133 @@ def scrub_text(text, names):
     return "".join(pieces) + text[at:]
 
 
+def marker_obj(line):
+    """The line as a dict if it has record.ps1's shape (keys marker/time/label once each, int or str values), else
+    None: any other line (duplicate keys, nested values, other keys) is scrubbed and checked as raw text."""
+    raw = line.lstrip("\ufeff")   # a BOM on any line (two writers, files joined), as json_value
+    try:
+        pairs = json.loads(raw, object_pairs_hook=Pairs)
+    except (ValueError, RecursionError):   # not JSON, a number too long for int(), nesting too deep
+        return None
+    if not isinstance(pairs, Pairs) or len({k for k, _ in pairs}) != len(pairs):   # an object, each key once
+        return None
+    m = dict(pairs)
+    if "marker" not in m or not set(m) <= {"marker", "time", "label"} or not all(type(v) in (int, str) for v in m.values()):
+        return None
+    return m
+
+
+class Pairs(list):
+    """A JSON object as its (key, value) pairs: a duplicate key keeps every value."""
+
+
+class Num(str):
+    """A JSON number (or NaN/Infinity) as its own text: kept exactly, any length."""
+
+
+UNESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
+def json_value(line):
+    """The line parsed with objects as Pairs and numbers as Num, or None if it is not JSON (or too deep to parse)."""
+    try:
+        return json.loads(line.lstrip("\ufeff"), object_pairs_hook=Pairs, parse_int=Num, parse_float=Num,
+                          parse_constant=Num)
+    except (ValueError, RecursionError):
+        return None
+
+
+def json_strings(line):
+    """Every string (keys too, every value of a duplicate key) of a line that is JSON but not record.ps1's shape,
+    decoded: a name written as \\u escapes is only seen this way. A line that does not parse gives its \\u escapes
+    decoded as text (if it has any)."""
+    v = json_value(line)
+    if v is None:   # not JSON, or nested past the parser's limit
+        return [UNESCAPE.sub(lambda m: chr(int(m[1], 16)), line)] if "\\u" in line else []
+    out, todo = [], [v]
+    while todo:   # a stack, not recursion: any depth the parser took
+        v = todo.pop()
+        if isinstance(v, Num):
+            continue
+        if isinstance(v, str):
+            out.append(v)
+        elif isinstance(v, Pairs):
+            for k, x in v:
+                out.append(k)
+                todo.append(x)
+        elif isinstance(v, list):
+            todo.extend(v)
+    return out
+
+
+def scrub_json(v, names):
+    """v (from json_value) as JSON text, learned names and local paths scrubbed in every string (keys too), duplicate
+    keys kept."""
+    if isinstance(v, Num):
+        return str.__str__(v)   # the number as written (1e400 stays 1e400)
+    if isinstance(v, str):
+        return json.dumps(scrub_local(scrub_text(v, names)))
+    if isinstance(v, Pairs):
+        return "{" + ", ".join(f"{scrub_json(k, names)}: {scrub_json(x, names)}" for k, x in v) + "}"
+    if isinstance(v, list):
+        return "[" + ", ".join(scrub_json(x, names) for x in v) + "]"
+    return json.dumps(v)
+
+
+def marker_text(text):
+    """The user-supplied text of a .markers.txt file (labels, and any non-JSON lines), without the JSON keys or
+    UTC timestamps so learned names like 'Mark' or 'Tim' don't match the structure itself."""
+    out = []
+    for i, line in enumerate(text.split("\n")):   # not splitlines(): U+2028 in a label is no line end
+        m = marker_obj(line)
+        if m is None:
+            if line.strip():
+                out.append(line)
+                out += json_strings(line)   # the decoded text of an out-of-shape JSON line
+            continue
+        for k, v in m.items():
+            if isinstance(v, str) and not (k == "time" and ISO_TIME.fullmatch(v)):
+                out.append(v)
+    return "\n".join(out)
+
+
+def scrub_markers(text, names):
+    """Scrub learned names and local paths in .markers.txt values without corrupting JSON keys or timestamps."""
+    out = []
+    for i, line in enumerate(re.findall(r"[^\n]*\n|[^\n]+$", text)):   # \n only, as marker_text
+        m = marker_obj(line)
+        if m is None:
+            text_line = scrub_local(scrub_text(line, names))
+            if any(scrub_local(scrub_text(s, names)) != s for s in json_strings(line)):   # a name in \u escapes
+                eol = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
+                v = json_value(line)
+                if v is None:   # not JSON (or nested past the parser's limit): blanked only if the scrubbed line,
+                    d = UNESCAPE.sub(lambda m: chr(int(m[1], 16)), text_line)   # its \u escapes decoded, still has a hit
+                    if scrub_local(scrub_text(d, names)) != d:
+                        text_line = eol
+                else:
+                    try:
+                        text_line = scrub_json(v, names) + eol
+                    except RecursionError:   # too deep to rebuild: blanked
+                        text_line = eol
+            out.append(text_line)
+            continue
+        changed = False
+        for k, v in list(m.items()):
+            if isinstance(v, str) and not (k == "time" and ISO_TIME.fullmatch(v)):
+                cleaned = scrub_local(scrub_text(v, names))
+                if cleaned != v:
+                    m[k] = cleaned
+                    changed = True
+        if changed:
+            bom = "\ufeff" if i == 0 and line.startswith("\ufeff") else ""
+            eol = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
+            out.append(bom + json.dumps(m) + eol)   # ASCII: a lone surrogate in a label stays an escape (UTF-8 can't write it)
+        else:
+            out.append(line)
+    return "".join(out)
+
+
 def session_parts(path):
     """Every part of the recording session `path` belongs to, in order: <base>.jsonl (part 1), <base>-part2.jsonl, ...
     (run.py --rotate-file). Only parts that exist."""
@@ -426,11 +554,12 @@ def part_number(path):
     return int(m.group(1)) if m else 1
 
 
-def scrub_files(paths, scrubber=None, context=None, texts=True):
+def scrub_files(paths, scrubber=None, context=None, texts=True, skip=()):
     """Scrub capture files of one session and (texts) their sibling text files in place, learning from all of them
     first (a name learned in part 3 is blanked in part 1). context: other files of the session, read only (default:
     every other existing part of the session, e.g. the part still being recorded). Two passes over the files, one
-    record in memory at a time (parts in order = records in seq order). Returns the Counter of changed rules."""
+    record in memory at a time (parts in order = records in seq order). skip: text file endings left alone.
+    Returns the Counter of changed rules."""
     paths = [Path(p) for p in paths]
     if context is None:
         context = [p for p in session_parts(paths[0]) if p not in paths] if paths else []
@@ -468,13 +597,16 @@ def scrub_files(paths, scrubber=None, context=None, texts=True):
         os.replace(tmp, p)
     for path in paths:
         stem = str(path.with_suffix(""))
-        for ext in SIBLINGS if texts else ():
+        for ext in [e for e in SIBLINGS if e not in skip] if texts else ():
             p = Path(stem + ext)
-            if p.exists() and (s.names or ext in LOCAL):
+            if p.is_file() and (s.names or ext in LOCAL or ext == ".markers.txt"):
                 t = p.read_text(encoding="utf-8", errors="replace")
-                new = scrub_text(t, s.names)
-                if ext in LOCAL:
-                    new = scrub_local(new)
+                if ext == ".markers.txt":
+                    new = scrub_markers(t, s.names)
+                else:
+                    new = scrub_text(t, s.names)
+                    if ext in LOCAL:
+                        new = scrub_local(new)
                 if new != t:
                     p.write_text(new, encoding="utf-8")
                     changed["text files"] += 1

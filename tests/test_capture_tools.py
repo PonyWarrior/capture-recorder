@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import threading
 import types
 import unittest
@@ -745,6 +746,254 @@ class Summary(unittest.TestCase):
             self.assertEqual(sm["check"], "LEAK")
             self.assertTrue(sm["summary_check"] and "LEAK" in text)
             self.assertEqual(json.loads(files[0].read_text(encoding="utf-8"))["check"], "LEAK")
+
+
+    def test_zones_and_markers(self):
+        import capture_summary
+
+        def area(inst, h, level, league="Standard"):   # S2C 0x001d: instance, hash, league, seed, 4 u8, 3 flags, level
+            return (b"\x00\x1d" + inst.to_bytes(4, "big") + h.to_bytes(2, "big") + w(league) + b"\x00\x00\x00\x01"
+                    + b"\x01\x05\x00\x13" + b"\x48\x05\x00" + bytes([level]) + b"\x00\x3c\x00\x00")
+
+        def at(ms):
+            return f"2026-12-09T10:00:{ms // 1000:02d}.{ms % 1000:03d}Z"
+
+        p1 = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 1, "S2C", b"\x00\x04", kept=True),
+              rec(2, 2, "C2S", b"\x00\x0f", kept=True), rec(3, 2, "S2C", area(7, 0x88ce, 0)),
+              rec(4, 2, "S2C", b"\x12\x34"), rec(5, 2, "S2C", b"\x00\x27", kept=True)]
+        # zone 1 (conn 2) goes on into part 2; zone 2's league holds a 4-byte (0xC0) code point
+        p2 = [rec(6, 2, "S2C", b"\x12\x34"), rec(7, 3, "C2S", b"\x00\x0f", kept=True),
+              rec(8, 3, "S2C", area(9, 0x02e1, 83, "Café\U0001d11e")), rec(9, 3, "S2C", b"\x12\x34"),
+              rec(10, 3, "S2C", b"\x00\x17" + w("Mark_Name") + w("hi") + w("") + bytes(4))]
+        # short or garbled area messages: no crash, no made-up level
+        self.assertIsNone(capture_summary.area(b"\x00\x1d\x00"))
+        self.assertIsNone(capture_summary.area(b"\x00\x1d" + bytes(6) + b"\x00\x05AB"))   # string past the end
+        self.assertIsNone(capture_summary.area(b"\x00\x1d" + bytes(6) + b"\x00\x02\x81AB" + bytes(12)))   # bad lead byte
+        self.assertIsNone(capture_summary.area(b"\x00\x1d" + bytes(6) + b"\x00\x01A" + bytes(5))["level"])   # cut off
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "capture-z"
+            write_jsonl(Path(f"{base}.jsonl"), p1)
+            write_jsonl(Path(f"{base}-part2.jsonl"), p2)
+            log = [{"attached": 1, "time": at(0)}, {"type": "send", "payload": {"type": "recorder", "t0": at(0)}},
+                   {"rotated": 2, "records": "capture-z-part2.jsonl", "finished": "capture-z.jsonl", "count": 6},
+                   {"detached": 1, "time": at(20)}]
+            Path(f"{base}.log").write_text("".join(json.dumps(x) + "\n" for x in log), encoding="utf-8")
+            # as record.ps1 writes them (PowerShell 5: a BOM); marker 2 at seq 8 (t 8 ms), 3 before any record,
+            # 4 with an unreadable time
+            Path(f"{base}.markers.txt").write_text(
+                json.dumps({"marker": 1, "time": at(4), "label": "box"}) + "\n"
+                + json.dumps({"label": "", "time": at(8), "marker": 2}) + "\nnot json\n"
+                + json.dumps({"marker": 3, "time": "2026-12-09T09:59:59.000Z", "label": ""}) + "\n"
+                + json.dumps({"marker": 4, "time": "x", "label": ""}) + "\n", encoding="utf-8-sig")
+            # OBS started recording 2 s before t0: video time = 2 s + t
+            Path(f"{base}.obs.txt").write_text(json.dumps({"obs": "start", "record_start": "2026-12-09T09:59:58.000Z"})
+                                               + "\n", encoding="utf-8")
+            sm, text = capture_summary.write(Path(f"{base}.jsonl"))
+            z = sm["zones"]
+            self.assertEqual([(x["zone"], x["conn"], x["area_hash"], x["instance"], x["level"]) for x in z],
+                             [(1, 2, "0x88ce", "0x00000007", 0), (2, 3, "0x02e1", "0x00000009", 83)])
+            self.assertEqual([(x["part"], x["first_seq"], x["last_part"], x["last_seq"], x["messages"]) for x in z],
+                             [(1, 3, 2, 6, 4), (2, 8, 2, 10, 3)])
+            self.assertEqual([x["markers"] for x in z], [[1], [2]])
+            self.assertEqual(z[1]["video"], "0:00:02.008")
+            m = sm["markers"]
+            self.assertEqual([(x["marker"], x["label"], x["t"], x["part"], x["seq"]) for x in m],
+                             [(1, "box", 4, 1, 4), (2, "", 8, 2, 8), (3, "", -1000, None, None), (4, "", None, None, None)])
+            self.assertEqual(m[0]["video"], "0:00:02.004")
+            self.assertIn("zone   1 area 0x88ce level 0 conn 2  part 1-2 seq 3-6", text)
+            self.assertIn("zone   2 area 0x02e1 level 83 conn 3  part 2 seq 8-10", text)
+            self.assertIn("marker 1 'box'", text)
+            self.assertIn("marker 3 '': at 2026-12-09T09:59:59.000Z, video 0:00:01.000\n", text)
+            self.assertEqual([(x["zone"], x["time"]) for x in m][2:], [(None, "2026-12-09T09:59:59.000Z"), (None, None)])
+            self.assertEqual([x["zone"] for x in m][:2], [1, 2])   # time "x": not shown
+            self.assertIn("part 2 seq 8, zone 2, video", text); self.assertIn("marker 4 '': at None\n", text)
+            # a name learned from the records in a label: the check says LEAK, the scrub blanks it; the same name as
+            # \\u escapes in a line not in record.ps1's shape: the check sees it, the scrub removes it; also nested
+            # past the parser's limit or with a 5000-digit number; other numbers are kept as written; arrays are no marker
+            deep = '{"a": ' * 1000 + '"\\u004dark_Name"' + '}' * 1000
+            odd = (deep + "\n" + '{"a": ' * 100000 + '"\\u004dark_Name"' + '}' * 100000 + "\n"
+                   + '{"n": ' + "9" * 5000 + ', "note": "\\u004dark_Name"}\n{"x": 1e400, "n": "\\u004dark_Name"}\n[1]\n[[1]]\n[["marker", 1]]\n')
+            for text in ('{"marker": 2, "note": "\\u004dark_Name"}\n', '{"marker": 3, "label": "Mark_Name", "label": "x"}\n',
+                         json.dumps({"marker": 1, "time": at(4), "label": "Mark_Name"}) + "\n"
+                         + '{"marker": 2, "note": "\\u004dark_Name"}\n{"marker": 3, "label": "\\u004dark_Name", "label": "x"}\n'
+                         + odd):
+                Path(f"{base}.markers.txt").write_text(text, encoding="utf-8")
+                self.assertTrue(any(s == "LEAK" and ".markers.txt" in t
+                                    for s, t in check_capture.check_path(Path(f"{base}.jsonl"))), text)
+            # while recording (C, N) the markers file is not checked yet, and run.py's close leaves it to record.ps1
+            self.assertFalse([x for x in check_capture.check_path(Path(f"{base}.jsonl"), recording=True)
+                              if x[0] == "LEAK" and ".markers.txt" in x[1]])
+            with tempfile.TemporaryDirectory() as d2:   # on copies: the scrub rewrites the records it learns names from
+                for e in (".jsonl", "-part2.jsonl", ".markers.txt"):
+                    shutil.copy(f"{base}{e}", Path(d2) / f"c{e}")
+                quiet(lambda: scrub_capture.scrub_files([Path(d2) / "c.jsonl", Path(d2) / "c-part2.jsonl"], skip=(".markers.txt",)))
+                self.assertEqual((Path(d2) / "c.markers.txt").read_text(encoding="utf-8"), text)
+            scrub_capture.scrub_files([Path(f"{base}.jsonl"), Path(f"{base}-part2.jsonl")])
+            lines = Path(f"{base}.markers.txt").read_text(encoding="utf-8").splitlines()
+            self.assertNotIn("Mark_Name", repr([json.loads(x, object_pairs_hook=list, parse_int=str) for x in lines if x and x[0] == "{" and len(x) < 9000]))   # duplicate keys too
+            self.assertFalse([x for x in lines if "Mark_Name" in scrub_capture.UNESCAPE.sub(lambda m: chr(int(m[1], 16)), x)])
+            self.assertIn('{"x": 1e400, "n": "XXXXXXXXX"}', lines)   # the number kept: strict JSON still
+            self.assertEqual(lines[-3:], ["[1]", "[[1]]", '[["marker", 1]]'])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual([m["marker"] for m in capture_summary.write(Path(f"{base}.jsonl"))[0]["markers"]], [1])
+            self.assertFalse([x for x in check_capture.check_path(Path(f"{base}.jsonl")) if x[0] == "LEAK"])
+
+
+    def test_zone_and_marker_edges(self):
+        import capture_summary
+
+        def area(inst, h, level):
+            return (b"\x00\x1d" + inst.to_bytes(4, "big") + h.to_bytes(2, "big") + w("Standard") + b"\x00\x00\x00\x01"
+                    + b"\x01\x05\x00\x13" + b"\x48\x05\x00" + bytes([level]) + b"\x00\x3c\x00\x00")
+
+        def at(ms):
+            return f"2026-12-09T10:00:{ms // 1000:02d}.{ms % 1000:03d}Z"
+
+        # two area messages on one connection: two zones on conn 2;
+        # seq 6 has an earlier t than seq 5 (t is not ordered across connections)
+        recs = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 2, "C2S", b"\x00\x0f", kept=True),
+                rec(2, 2, "S2C", area(7, 0x88ce, 0)), rec(3, 2, "S2C", b"\x12\x34"),
+                rec(4, 2, "C2S", b"\x00\x0f", kept=True), rec(5, 2, "S2C", area(9, 0x02e1, 83)),
+                dict(rec(6, 4, "S2C", b"\x12\x34"), t=3)]
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "capture-e"
+            write_jsonl(Path(f"{base}.jsonl"), recs)
+            log = [{"attached": 1, "time": at(0)}, {"type": "send", "payload": {"type": "recorder", "t0": at(0)}}]
+            Path(f"{base}.log").write_text("".join(json.dumps(x) + "\n" for x in log), encoding="utf-8")
+            # marker 1 with a later label line; a time without UTC offset; NaN, a string, a bool and a list are not markers
+            Path(f"{base}.markers.txt").write_text(
+                json.dumps({"marker": 1, "time": at(4), "label": ""}) + "\n"
+                + json.dumps({"marker": 2, "time": "2026-12-09T10:00:00.002", "label": 5}) + "\n"
+                + '{"marker": NaN, "time": "2026-12-09T10:00:00.001Z"}\n{"marker": "x"}\n{"marker": true}\n{"marker": [1]}\n'
+                + '{"marker": ' + "9" * 5000 + '}\n' + "[" * 100000 + "\n"   # too long for int(), too deep: skipped
+                + json.dumps({"marker": 0, "time": at(1)}) + "\n" + json.dumps({"marker": -3, "time": at(1)}) + "\n"
+                + json.dumps({"marker": 1, "time": at(1), "label": "again"}) + "\n"   # a number twice: the first stays
+                + json.dumps({"marker": 1, "label": "boss"}) + "\n" + '{"marker": 1, "label": null}\n'   # damage: boss stays
+                + '{"marker": 5, "time": NaN}\n{"marker": 6, "time": 1e999}\n{"marker": 7, "time": {"a": 1}}\n',
+                encoding="utf-8")
+            Path(f"{base}.obs.txt").write_text(json.dumps({"obs": "start", "record_start": "2026-12-09T09:59:58"}) + "\n",
+                                               encoding="utf-8")
+            sm, text = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual([(x["conn"], x["area_hash"], x["first_seq"], x["last_seq"], x["messages"], x["video"])
+                              for x in sm["zones"]], [(2, "0x88ce", 2, 3, 2, None), (2, "0x02e1", 5, 5, 1, None)])
+            self.assertEqual([(m["marker"], m["label"], m["t"], m["seq"]) for m in sm["markers"]],
+                             [(1, "boss", 4, 4), (2, "", None, None)])   # 5-7: not record.ps1's shape
+            self.assertEqual(sm["zones"][1]["markers"], [])   # marker 1 (t 4) is before zone 2 starts (t 5)
+            json.loads(Path(f"{base}.summary.json").read_text(encoding="utf-8"),
+                       parse_constant=lambda c: self.fail(f"{c} in summary.json"))
+            # the latest record at or before a marker is chosen by t, not by file order
+            Path(f"{base}.markers.txt").write_text(json.dumps({"marker": 1, "time": at(3)}) + "\n", encoding="utf-8")
+            sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual((sm["markers"][0]["seq"], sm["markers"][0]["part"]), (6, 1))
+            Path(f"{base}.markers.txt").write_text("".join(json.dumps({"marker": n, "time": at(3)}) + "\n" for n in range(1, 203)),
+                                                   encoding="utf-8")   # long lists are capped in the session text
+            sm, text = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual(len(sm["markers"]), 202); self.assertIn("  ... 2 more (all in the .summary.json)\n", text)
+            self.assertIn("marker 200 ", text); self.assertNotIn("marker 201 ", text)
+            # a label line before its timed line; a time near year 9999 with a valid OBS start; a record without t
+            Path(f"{base}.markers.txt").write_text(
+                json.dumps({"marker": 1, "label": "x"}) + "\n" + json.dumps({"marker": 1, "time": at(3)}) + "\n"
+                + json.dumps({"marker": 2, "time": "9999-12-31T23:59:59.999Z"}) + "\n"
+                + json.dumps({"marker": 3, "time": at(2), "label": "\u7bb1"}) + "\n", encoding="utf-8")
+            Path(f"{base}.obs.txt").write_text(json.dumps({"obs": "start", "record_start": at(0)}) + "\n", encoding="utf-8")
+            write_jsonl(Path(f"{base}.jsonl"), recs + [{k: v for k, v in rec(7, 2, "S2C", b"\x12\x34").items() if k != "t"}])
+            sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual([(m["marker"], m["label"], m["t"], m["seq"]) for m in sm["markers"]][0], (1, "x", 3, 6))
+            self.assertEqual((sm["markers"][1]["t"], sm["markers"][1]["seq"]), (None, None))   # past 2 days: not placed
+            # the session text on a console without the label's character (record.ps1 reads it piped)
+            env = dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
+            res = subprocess.run([sys.executable, str(SCRIPTS / "capture_summary.py"), f"{base}.jsonl"], env=env,
+                                 capture_output=True)
+            self.assertNotIn(b"Traceback", res.stderr); self.assertIn(b"\\u7bb1", res.stdout)
+            # the same area record twice (same conn and seq): two zones, not one
+            write_jsonl(Path(f"{base}.jsonl"), recs + [rec(5, 2, "S2C", area(9, 0x02e1, 83))])
+            sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual([x["first_seq"] for x in sm["zones"]], [2, 5, 5])
+            # a later record of zone 2 with an earlier t keeps the zone's end; an area record with a t past float range
+            # is counted but makes no zone; a marker at the zone's end is in it
+            write_jsonl(Path(f"{base}.jsonl"), recs + [dict(rec(7, 2, "S2C", b"\x12\x34"), t=1),
+                                                       dict(rec(8, 2, "S2C", area(9, 0x02e1, 83)), t=10 ** 400)])
+            Path(f"{base}.markers.txt").write_text(json.dumps({"marker": 1, "time": at(5)}) + "\n", encoding="utf-8")
+            sm, text = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual([(x["first_seq"], x["t_end"], x["messages"], x["markers"]) for x in sm["zones"]],
+                             [(2, 3, 2, []), (5, 5, 2, [1])])
+            # many markers after the last record: each placed at it, without a scan per marker
+            Path(f"{base}.markers.txt").write_text("".join(json.dumps({"marker": n, "time": at(9000 + n)}) + "\n"
+                                                           for n in range(1, 50001)), encoding="utf-8")
+            began = time.monotonic(); sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertLess(time.monotonic() - began, 20)
+            self.assertEqual({(m["part"], m["seq"]) for m in sm["markers"]}, {(1, 5)})   # the record with the largest t
+            # an unreadable markers file (here a folder): no markers, the summary is still written
+            Path(f"{base}.markers.txt").unlink(); Path(f"{base}.markers.txt").mkdir()
+            sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual(sm["markers"], [])
+            Path(f"{base}.markers.txt").rmdir()
+            # a BOM in the middle of the file (files joined); full-width digits are no time; a label past 200 is cut
+            Path(f"{base}.markers.txt").write_text(
+                json.dumps({"marker": 1, "time": at(4)}) + "\n\ufeff" + json.dumps({"marker": 2, "time": at(4), "label": "y" * 10000})
+                + "\n" + json.dumps({"marker": 3, "time": at(4).replace("0", "\uff10")}, ensure_ascii=False) + "\n",
+                encoding="utf-8")
+            sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual([(m["marker"], len(m["label"]), m["time"] is None) for m in sm["markers"]],
+                             [(1, 0, False), (2, 200, False), (3, 0, True)])
+        # a line that is not JSON is scrubbed in place; it is blanked only if a \\u escape still spells a name
+        names = {"Bobby", "Tim"}
+        text = "note C:\\Users\\Tester\\updates\\x.txt\nBobby said \\u then left\n\\u0054im was here {\n"
+        with unittest.mock.patch.dict(os.environ, {"USERPROFILE": r"C:\Users\Tester"}):
+            out = scrub_capture.scrub_markers(text, names)
+        lines = out.split("\n")
+        self.assertNotIn("Tester", lines[0]); self.assertIn("updates\\x.txt", lines[0])
+        self.assertEqual(lines[1], "XXXXX said \\u then left"); self.assertEqual(lines[2], "")
+        # learned names inside the keys ("Mark" in marker, "Tim" in time, "abe" in label): only the values are scrubbed
+        line = json.dumps({"marker": 1, "time": at(4), "label": "Tim box"}) + "\n"
+        names = {"Mark", "Tim", "abe"}
+        self.assertEqual(scrub_capture.marker_text(line), "Tim box")
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "capture-k"
+            Path(f"{base}.markers.txt").write_text(scrub_capture.scrub_markers(line, names), encoding="utf-8")
+            m = capture_summary.markers(str(base), at(0))
+            self.assertEqual((m[0]["marker"], m[0]["t"]), (1, 4)); self.assertNotIn("Tim", m[0]["label"])
+            self.assertFalse(scrub_capture.text_hits(scrub_capture.marker_text(json.dumps({"marker": 1, "time": at(4)})),
+                                                     names))
+        # the summary reads the same shape as the scrub: a duplicate key or an extra key is no marker;
+        # U+2028 in a label is no line end; a damaged t (a string) on an instance 0x0027 makes no crash
+        with tempfile.TemporaryDirectory() as d:
+            base = Path(d) / "capture-s"
+            Path(f"{base}.markers.txt").write_text(
+                json.dumps({"marker": 1, "time": at(4), "label": "a\u2028b"}, ensure_ascii=False) + "\n"
+                + '{"marker": 4, "marker": 9, "time": "%s"}\n' % at(4)
+                + '{"marker": 3, "time": "%s", "label": "", "extra": {"a": 1}}\n' % at(4)
+                + json.dumps({"marker": 2, "time": at(5)}) + "\n", encoding="utf-8")
+            self.assertEqual([(m["marker"], m["label"]) for m in capture_summary.markers(str(base), at(0))],
+                             [(1, "a\u2028b"), (2, "")])
+            text = Path(f"{base}.markers.txt").read_text(encoding="utf-8")
+            self.assertEqual(scrub_capture.scrub_markers(text, {"Nobody"}), text)
+            write_jsonl(Path(f"{base}.jsonl"), [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 2, "C2S", b"\x00\x0f", kept=True),
+                                                dict(rec(2, 2, "S2C", b"\x00\x27"), t="5")])
+            self.assertEqual(capture_summary.write(Path(f"{base}.jsonl"))[0]["zone_changes"][0]["time"], None)
+            capture_summary.write(Path(f"{base}.jsonl"))
+        # overlapping zones (an old connection's late messages): a marker is in one zone, the later one
+        z = capture_summary.zone_index([{"t_start": 0, "t_end": 100}, {"t_start": 50, "t_end": 200}],
+                                       [{"marker": 1, "t": 60}, {"marker": 2, "t": -5}], [], at(0))
+        self.assertEqual([x["markers"] for x in z], [[], [1]])
+        # a far-off OBS start or a video time past two days: no video time
+        self.assertIsNone(capture_summary.video_time([{"obs": "start", "record_start": "0001-01-01T00:00:00Z"}], 0, at(0)))
+        self.assertIsNone(capture_summary.video_time([{"obs": "start", "record_start": at(0)}], 3 * 86_400_000, at(0)))
+        self.assertIsNone(capture_summary.ms_since("2026-01-01T00:00:00", "2026-01-01T00:00:01"))
+        self.assertIsNone(capture_summary.ms_since(at(0), "2026-12-09T10:00:00+05:00"))
+        # a lone surrogate in a label with a learned name: the rewritten line is ASCII and the file writable
+        with tempfile.TemporaryDirectory() as d:
+            mt = Path(d) / "capture-u.markers.txt"
+            mt.write_text('{"marker": 1, "time": "%s", "label": "\\ud800 Bobby"}\n' % at(4), encoding="utf-8")
+            new = scrub_capture.scrub_markers(mt.read_text(encoding="utf-8"), {"Bobby"})
+            mt.write_text(new, encoding="utf-8")
+            self.assertNotIn("Bobby", new); self.assertTrue(new.isascii())
+            self.assertFalse(scrub_capture.text_hits(scrub_capture.marker_text(new), {"Bobby"}))
+        # lines not in record.ps1's shape are scrubbed and checked whole: a duplicate key, a nested value, a name as key
+        for line in ('{"marker": 1, "label": "Alice", "label": "x"}', '{"marker": 1, "note": {"who": "Alice"}}',
+                     '{"marker": 1, "Alice": ""}'):
+            self.assertNotIn("Alice", scrub_capture.scrub_markers(line, {"Alice"}))
+            self.assertTrue(scrub_capture.text_hits(scrub_capture.marker_text(line), {"Alice"}))
 
 
 class Scripts(unittest.TestCase):

@@ -10,9 +10,10 @@ The launcher writes everything to `logs\` next to the scripts, named after the s
 | `capture-<time>.log` | `run.py` | the runner's status lines: `loaded`, `attached`, the script's messages (including `t0` in `recorder`), `rotated`, `detached`, errors |
 | `capture-<time>.out.txt`, `.err.txt` | the launcher | run.py's console output and errors (look here when the recorder didn't start) |
 | `capture-<time>.parts.txt` | the launcher | one line per finished part: `part <k>`, its file, your label |
+| `capture-<time>.markers.txt` | the launcher | one JSON line per M marker (number, UTC time) and one per label you typed |
 | `capture-<time>.timeline.txt` | `capture_decode.py` | every message in order: time, connection (`l` login, `i` instance, `?` unknown), direction, id, length, the first payload bytes |
 | `capture-<time>.summary.txt` | `capture_decode.py` | per connection kind, direction and id: count, bytes, min and max length |
-| `capture-<time>.summary.json`, `.session.txt` | `capture_summary.py` | the session summary: recorder start and stop, the client exe (size, link time), every hook's address and bytes compared with the exe file, `capture_sigs.py`'s result, message counts per part, zone changes with their wall-clock time, OBS times, the scrub result and each part's check |
+| `capture-<time>.summary.json`, `.session.txt` | `capture_summary.py` | the session summary: recorder start and stop, the client exe (size, link time), every hook's address and bytes compared with the exe file, `capture_sigs.py`'s result, message counts per part, zone changes with their wall-clock time, the zone index (every area visit) and the markers placed in it, OBS times, the scrub result and each part's check |
 | `capture-<time>.obs.txt` | `obs_sync.py` | only with OBS: when the video started and stopped, chapters (the video's file name, never its folder) |
 | `sigs-failed-<time>.txt` | the launcher | only when the hooks don't fit the build: `capture_sigs.py`'s output, for [a new client build](new-game-version.md) |
 

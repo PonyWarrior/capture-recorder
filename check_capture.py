@@ -1,7 +1,9 @@
 """Is a record-all.js capture complete and clean? (README.md; works while
 recording, and is what record.ps1 runs.)
 
-    python check_capture.py logs/capture-X.jsonl
+    python check_capture.py [--recording] logs/capture-X.jsonl
+
+--recording: the session is still recording, so its .markers.txt is left out (it is scrubbed and checked at the stop).
 
 Prints one line per check: OK, WAIT (not seen yet: play on), LEAK (recorded what a capture must not
 hold, a secret or identifiable information: delete the files, or run scrub_capture.py for the identifiable
@@ -48,10 +50,11 @@ def pii(recs, kind, texts=None, context=(), names=(), header_path=None):
     if bad:
         out.append(("LEAK", f"character list: {len(bad)} records not scrubbed"))
     for name, text in (texts or {}).items():
-        hits = {n for _, _, n in scrub_capture.text_hits(text, s.names)}
+        scan = scrub_capture.marker_text(text) if name.endswith(".markers.txt") else text
+        hits = {n for _, _, n in scrub_capture.text_hits(scan, s.names)}
         if hits:
             out.append(("LEAK", f"{name}: {len(hits)} names learned from the capture; run scrub_capture.py"))
-        if name.endswith(scrub_capture.LOCAL) and scrub_capture.local_hits(text):
+        if (name.endswith(scrub_capture.LOCAL) or name.endswith(".markers.txt")) and scrub_capture.local_hits(scan):
             out.append(("LEAK", f"{name}: this PC's home folder or user name; run scrub_capture.py"))
     if header_path:
         if scrub_capture.text_hits(header_path, s.names):
@@ -150,8 +153,9 @@ def slim(path, scrubber, count):
                 yield {f: r[f] for f in ("seq", "conn", "dir", "framed", "kept") if f in r} | {"hex": r["hex"][:8], "slim": 1}
 
 
-def check_path(path):
-    """check() on one capture file (one part), with its session's other parts and its sibling text files."""
+def check_path(path, recording=False):
+    """check() on one capture file (one part), with its session's other parts and its sibling text files.
+    recording: the session is still recording, so its .markers.txt (scrubbed at the stop) is not checked yet."""
     path = Path(path)
     recs = scrub_capture.read(path)   # only the last line may be half written (still recording)
     # the session's other parts (run.py --rotate-file): connection kinds and the "recorded yet" checks span them
@@ -160,7 +164,7 @@ def check_path(path):
     context = list(slim(path, s, n))
     stem = str(path.with_suffix(""))
     texts = {Path(stem + e).name: Path(stem + e).read_text(encoding="utf-8", errors="replace")
-             for e in scrub_capture.SIBLINGS if Path(stem + e).exists()}
+             for e in scrub_capture.SIBLINGS if Path(stem + e).is_file() and not (recording and e == ".markers.txt")}
     head = scrub_capture.header(path)
     hp = head.get("path") if isinstance(head, dict) and isinstance(head.get("path"), str) else None
     return [client(head)] + check(recs, texts, context, s.names, n[0], header_path=hp)
@@ -199,7 +203,11 @@ def status(res):
 
 
 def main():
-    res = check_path(sys.argv[1])
+    args = sys.argv[1:]
+    path = next((a for a in args if a != "--recording"), None)
+    if path is None:
+        sys.exit(__doc__)
+    res = check_path(path, recording="--recording" in args)
     for st, text in res:
         print(f"{st:4}  {text}")
     return status(res)

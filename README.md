@@ -39,8 +39,9 @@ troubleshooting, and [validating a new game version](docs/new-game-version.md).
    this game build is a verified one (`client_version.py`, see "Verified client versions") and that the hooks fit it
    (`capture_sigs.py`), and asks for a full or a sample capture.
 3. Start the game when told; the recorder attaches as it starts, so the login is recorded too.
-4. Play. In the launcher window: **N** = next item (ends the current part, asks an optional label, goes on recording),
-   **C** = check the current part, **S** = stop cleanly. **Stop with S before closing the game.**
+4. Play. In the launcher window: **M** = marker (a numbered mark at that moment, within about 0.3 s, e.g. right before you open a box;
+   asks an optional label; an OBS chapter `marker <n>`), **N** = next item (ends the current part, asks an optional label,
+   goes on recording), **C** = check the current part, **S** = stop cleanly. **Stop with S before closing the game.**
 5. At S it scrubs all parts again, decodes them and checks every part (OK / WAIT / LEAK / UNVERIFIED), then writes a session
    summary. Files go to `logs\capture-<time>*` next to the scripts. A LEAK offers to delete the capture.
 
@@ -82,7 +83,7 @@ python capture_summary.py logs\cap.jsonl --exe "<path>\PathOfExileSteam.exe"
 | `scrub_capture.py` | blanks identifiable information in place, same lengths |
 | `check_capture.py` | is a capture complete and clean? |
 | `capture_decode.py` | timeline and per-id summary; `--src <C# tree>` (or `CAPTURE_DECODE_SRC`, or a git-ignored `capture_decode.src` file holding the path) names ids from `const ushort …Id = 0x..` declarations |
-| `capture_summary.py` | session summary (`.summary.json`, `.session.txt`) from the scrubbed files only |
+| `capture_summary.py` | session summary (`.summary.json`, `.session.txt`) from the scrubbed files only, with a zone index and the markers |
 | `capture_compare.py` | compares a capture byte for byte with the packet trace logs of a server you run yourself |
 | `obs_sync.py` | optional OBS sync (obs-websocket v5, standard library only) |
 | `tests\` | self-tests, no client needed: `python tests\test_capture_tools.py` |
@@ -204,10 +205,32 @@ signatures need updating first: see
 ## Video (OBS)
 
 If OBS runs with its WebSocket server on (Tools > WebSocket Server Settings, port 4455), the launcher starts OBS's
-recording with the capture, adds a chapter `part <k>` at each N (OBS 30.2+, Hybrid MP4) and stops it at S. Password:
+recording with the capture, adds a chapter `part <k>` at each N and `marker <n>` at each M (OBS 30.2+, Hybrid MP4) and stops it at S. Password:
 `OBS_WEBSOCKET_PASSWORD` (also `OBS_WEBSOCKET_PORT`, `OBS_WEBSOCKET_HOST`), else an `obs.json` next to the scripts:
 `{"host": "127.0.0.1", "port": 4455, "password": "..."}` (git-ignored; never commit it). `capture-<t>.obs.txt` logs
-when the video started, so a record's video time is `t0 + t − record_start`.
+when the video started (the session summary gives each zone's and marker's video time), so a record's video time is `t0 + t − record_start`.
+
+## Zone index and markers
+
+At S the session summary lists every zone visit (each area message S2C 0x001d on an instance connection), in time
+order: area hash (the WorldAreas `HASH16`; the summary has no area names, map them with your own copy of
+the game data), area level (0 = the area's own level), connection, the part and `seq` range, `t` range, message
+count, wall-clock and video time, and the markers made in it (a marker is in the last zone that started at or before
+it, also during the loading to the next one). Each marker (`capture-<t>.markers.txt`: number, UTC
+time; saved at the key press, the label you type after it as a second line) gets the latest record at or before it
+(its part and `seq`; the marker's `t` is its own time), its zone and its video time. Labels are scrubbed and
+checked like the other text files (the label values only, not the JSON keys; a line not in the recorder's own shape is
+scrubbed and checked whole, also its decoded strings): don't type names into them. A marker's time is when the launcher reads the M key:
+within about 0.3 s of the press, or when a running C check or N ends if you press M during one. Keys typed while the
+marker is saved start its label (Enter ends it, Backspace edits it, up to 200 characters; keys still waiting after
+Enter are ignored, not run); Ctrl+C stops the recording, also at the
+label prompt (AltGr+C types a character). After the game closed, M and N are refused (also typed as the label), and a label typed while it closed
+is not saved (the marker is). S, N, C or M typed alone (upper case) as the label runs
+that key right after it (M: the next marker). The markers file is scrubbed and checked at S: C and N leave it out. A
+marker time more than a day before the recording or two days after it is kept but not placed, and the summary cuts a
+label to 200 characters. If nothing was recorded, the markers file is deleted. The session
+text lists the first 200 zones and markers (all are in the `.summary.json`); in a sampled part (`--samples K`) the
+zones cover the kept records only.
 
 ## Other limits
 
