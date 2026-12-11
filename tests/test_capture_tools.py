@@ -25,7 +25,14 @@ import capture_compare as cc  # noqa: E402
 import capture_decode as cd  # noqa: E402
 import check_capture  # noqa: E402
 import client_version  # noqa: E402
+import consent  # noqa: E402
 import scrub_capture  # noqa: E402
+
+# Never the real %LOCALAPPDATA%: the risk warning counts as accepted in a temporary one (run.py subprocesses inherit
+# it); the Consent tests use their own
+_appdata = tempfile.TemporaryDirectory()
+os.environ["LOCALAPPDATA"] = _appdata.name
+consent.accept()
 
 
 def quiet(fn, *args):
@@ -745,7 +752,7 @@ class Scripts(unittest.TestCase):
         import py_compile
         with tempfile.TemporaryDirectory() as d:
             for f in ("frida/run.py", "capture_sigs.py", "scrub_capture.py", "check_capture.py", "obs_sync.py",
-                      "capture_summary.py", "client_version.py"):
+                      "capture_summary.py", "client_version.py", "consent.py"):
                 py_compile.compile(str(SCRIPTS / f), doraise=True, cfile=str(Path(d) / "x.pyc"))
 
     def test_run_refuses_recorder_without_records(self):
@@ -1021,6 +1028,78 @@ class ClientVersion(unittest.TestCase):
         write_jsonl(f, p1 + [rec(9, 1, "S2C", b"\x00\x16\xff")], VERIFIED_CLIENT | {"sha256": "ef" * 32,
                                                                                   "link_time": "0x6c000000"})
         self.assertEqual(check_capture.status(check_capture.check_path(f)), 1)
+
+
+class Consent(unittest.TestCase):
+    """The risk warning: asked on the first run, only yes goes on and is kept, then never asked again."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        patch = unittest.mock.patch.dict(os.environ, {"LOCALAPPDATA": d.name})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    class Tty(io.StringIO):
+        def isatty(self):
+            return True
+
+    def ask(self, answer):
+        out = io.StringIO()
+        consent.ensure(self.Tty(answer), out)
+        return out.getvalue()
+
+    def test_yes_stores_and_goes_on(self):
+        for yes in ("yes\n", " Y \n"):
+            consent.path().unlink(missing_ok=True)
+            out = self.ask(yes)
+            self.assertIn("may get your account banned", out)
+            self.assertIn("(yes/no)", out)
+            self.assertTrue(consent.accepted())
+            self.assertEqual(json.loads(consent.path().read_text(encoding="utf-8"))["warning_sha256"], consent.sha())
+
+    def test_no_exits(self):
+        for answer in ("no\n", "\n", "", "yeah\n", "ok\n"):   # anything but yes/y, an empty line, EOF
+            with self.assertRaises(SystemExit) as cm:
+                self.ask(answer)
+            self.assertTrue(cm.exception.code)   # nonzero
+            self.assertFalse(consent.path().exists())
+
+    def test_second_run_doesnt_ask(self):
+        self.ask("y\n")
+        self.assertEqual(self.ask(""), "")   # nothing shown, nothing read
+        # a changed warning is asked again
+        with unittest.mock.patch.object(consent, "WARNING", consent.WARNING + " Changed."):
+            with self.assertRaises(SystemExit):
+                self.ask("")
+
+    def test_non_interactive_refused(self):
+        with self.assertRaises(SystemExit) as cm:
+            consent.ensure(io.StringIO("yes\n"), io.StringIO())   # piped: never auto-accepted, even a "yes"
+        self.assertIn("python consent.py", str(cm.exception.code))
+        self.assertFalse(consent.path().exists())
+        # run.py: refused before anything is detected, attached or written
+        records = Path(os.environ["LOCALAPPDATA"]) / "c.jsonl"
+        run = subprocess.run([sys.executable, str(SCRIPTS / "frida/run.py"), "no-such-process-x.exe", "--follow",
+                              "--records", str(records), str(SCRIPTS / "frida/record-all.js")],
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("has not been accepted yet", run.stderr)
+        self.assertNotIn("waiting", run.stdout)
+        self.assertFalse(records.exists())
+
+    def test_readme_warning_matches(self):   # one text: the README's WARNING block is the prompt's
+        readme = (SCRIPTS / "README.md").read_text(encoding="utf-8")
+        block = []
+        for line in readme.splitlines():
+            if line.startswith("> **WARNING.**") or (block and line.startswith("> ")):
+                block.append(line[2:])
+            elif block:
+                break
+        if not block:
+            self.skipTest("this README has no WARNING block")
+        text = " ".join(block).replace("**", "").replace("[Frida](https://frida.re)", "Frida")
+        self.assertEqual(" ".join(text.split()), consent.WARNING)
 
 
 class Recorder(unittest.TestCase):

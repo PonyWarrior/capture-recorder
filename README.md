@@ -3,7 +3,11 @@
 > **WARNING.** This tool attaches [Frida](https://frida.re) to the official Path of Exile client and hooks its network
 > code. Doing that breaks Grinding Gear Games' terms of use and **may get your account banned**. Use it at your own
 > risk, on your own account, and only if you accept that risk. A capture is a record of your own session: **never share
-> one without checking it first** (see "What is removed, and the limits" below).
+> one without checking it first** (README.md, "What is removed, and the limits").
+>
+> On the first run the launcher and run.py show this warning and ask whether you accept the risk: only `yes` goes on.
+> The answer is kept in `%LOCALAPPDATA%\capture-recorder\risk-accepted.json` (with the warning's hash, so a changed
+> warning is asked again); delete that file to be asked again.
 
 I wrote this to record my own Path of Exile client's game messages, both directions, to a JSONL file for protocol
 research and emulator work. It records every message of the login and instance connections, server → client **after

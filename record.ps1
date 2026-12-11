@@ -32,6 +32,10 @@ if ($LASTEXITCODE -ne 0) {
 }
 Say '      OK' Green
 
+# The risk warning (README.md), asked once: only yes goes on (consent.py; run.py refuses until it was accepted)
+& python (Join-Path $here 'consent.py')
+if ($LASTEXITCODE -ne 0) { Quit 'The risk was not accepted: nothing was recorded.' }
+
 Say '[2/4] Checking that the recorder fits this game version ...'
 # The install to record (client_version.py --find): -Exe, else the game running now (the build that will be
 # recorded), else the only install in the Steam libraries / standalone folders. Several or none: the user picks.

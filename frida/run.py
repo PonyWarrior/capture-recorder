@@ -19,6 +19,7 @@ import frida
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import client_version  # noqa: E402
+import consent  # noqa: E402
 import scrub_capture  # noqa: E402
 
 
@@ -215,6 +216,7 @@ def main():
         ap.error("--samples needs --records and K >= 0")
     if args.records:
         args.finish_rpc = "finish"   # the last batch, still queued in the script
+    consent.ensure()   # the risk warning, accepted once; before any file, detection or attach
     if os.path.isdir(args.target):   # an install folder: its game exe
         try:
             args.target = client_version.game_exe(args.target)
