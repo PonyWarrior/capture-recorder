@@ -30,7 +30,7 @@ import decoders  # noqa: E402
 
 DEFAULTS = {"logs": os.path.join(HERE, "..", "logs"), "cache": os.path.join(HERE, "cache"), "client_db": None, "game_files": None}
 CFG = dict(DEFAULTS)
-CACHE_VERSION = 3   # raise when the cached shapes change (record tuple, names rules): old caches are then rebuilt
+CACHE_VERSION = 4   # raise when the cached shapes change (record tuple, names rules): old caches are then rebuilt
 
 
 def read_json(p):
@@ -63,7 +63,7 @@ def write_cache(p, built_from, v):
     tmp = f"{p}.{os.getpid()}.tmp"
     try:
         os.makedirs(os.path.dirname(p), exist_ok=True)
-        for old in glob.glob(os.path.join(glob.escape(os.path.dirname(p)), '*.tmp')):   # left by a killed capq
+        for old in glob.glob(os.path.join(glob.escape(os.path.dirname(p)), '*.bin.*.tmp')):   # left by a killed capq
             with contextlib.suppress(OSError):
                 if time.time() - os.path.getmtime(old) > 86400: os.remove(old)
         with open(tmp, 'wb') as f: marshal.dump(((CACHE_VERSION, built_from), v), f)
@@ -142,7 +142,8 @@ def names():
         paths |= {p.rsplit('.', 1)[0] for p in paths if p.endswith(('.ot', '.ao', '.otc', '.aoc'))}
         if c:
             try:   # monsters are created as "<variety>@<level>"
-                paths |= {f'{i}@{lv}' for (i,) in c.execute('select Id from MonsterVarieties') for lv in range(1, 101)}
+                paths |= {f'{i}@{lv}' for (i,) in c.execute('select Id from MonsterVarieties')
+                          if isinstance(i, str) and i.isascii() for lv in range(1, 101)}   # H() hashes bytes < 0x100
             except sqlite3.Error as e:   # an export without the table is complete as it is (cached); else retry next time
                 print(f"capq: no monster names ({e})", file=sys.stderr); ok = ok and str(e).startswith('no such table')
         for p in sorted(paths):   # sorted: the same names on every build
@@ -160,23 +161,29 @@ def _db_paths(c, rx, paths):
                 for v in row:
                     if isinstance(v, str) and 'Metadata/' in v: paths.update(rx.findall(v))
         except sqlite3.Error as e:
-            print(f"capq: --client-db table {t!r} skipped ({e})", file=sys.stderr); ok = False
+            print(f"capq: --client-db table {t!r} skipped ({e})", file=sys.stderr)
+            ok = ok and str(e).startswith(('no such module', 'no such table'))   # permanent: cache; else retry
     return ok
 
 
 def _zip_paths(rx, paths):
     if not CFG['game_files']: return
     with zipfile.ZipFile(CFG['game_files']) as z:
-        for n in z.namelist():
-            if n.lower().endswith(('.ot', '.otc', '.ao', '.aoc', '.et', '.tgr', '.arm')):
-                raw = z.read(n); s = raw.decode('utf-16-le' if raw[:2] == b'\xff\xfe' else 'utf-8', 'ignore')
+        for zi in z.infolist():
+            if zi.filename.lower().endswith(('.ot', '.otc', '.ao', '.aoc', '.et', '.tgr', '.arm')):
+                if zi.file_size > 64 << 20:   # no such file is near this size: a damaged entry
+                    print(f"capq: --game-files {zi.filename!r} skipped ({zi.file_size} bytes)", file=sys.stderr); continue
+                raw = z.read(zi); s = raw.decode('utf-16-le' if raw[:2] == b'\xff\xfe' else 'utf-8', 'ignore')
                 paths.update(rx.findall(s))
                 paths.update(p for p in re.findall(r'"([A-Za-z0-9_/]+)"', s) if p.count('/') >= 2)
 
 
 def knowledge():
     """messages-3.30.json: "S2C 0xNNNN" -> {name, noise, ...}; entries that are not objects are skipped."""
-    k = read_json(os.path.join(HERE, "messages-3.30.json")); k.pop('_about', None)
+    k = read_json(os.path.join(HERE, "messages-3.30.json"))
+    if not isinstance(k, dict):
+        print("capq: messages-3.30.json is not an object, no message names", file=sys.stderr); return {}
+    k.pop('_about', None)
     bad = [x for x, v in k.items() if not isinstance(v, dict)]
     if bad: print(f"capq: messages-3.30.json: {', '.join(bad[:5])} not an object, skipped", file=sys.stderr)
     return {x: v for x, v in k.items() if isinstance(v, dict)}
@@ -195,15 +202,15 @@ class Session:
     def __init__(self, name):
         if name.lower().endswith('.jsonl'):
             self.logs, name = os.path.dirname(os.path.abspath(name)), os.path.basename(name)[:-6]
-            if m := re.fullmatch(r'(.+)-part[0-9]+', name):   # a later part's file: load its whole session
-                print(f"capq: {name} is a part of {m[1]}: loading the whole session", file=sys.stderr); name = m[1]
         else:
             if re.search(r"[/\\]|\.\.", name): raise SystemExit(f"session {name!r}: a name, or a path to its .jsonl")
             self.logs = CFG['logs']
+        if m := re.fullmatch(r'(.+)-part[0-9]+', name):   # a later part: load its whole session
+            print(f"capq: {name} is a part of {m[1]}: loading the whole session", file=sys.stderr); name = m[1]
         self.name = name if name.startswith('capture-') else 'capture-' + name
         base = os.path.join(self.logs, self.name)
         if not os.path.exists(base + '.jsonl'): raise SystemExit(f"no {base}.jsonl")
-        rx = re.compile(re.escape(self.name) + r'-part([1-9][0-9]*)\.jsonl')   # 2, 3 ... as the recorder names them
+        rx = re.compile(re.escape(self.name) + r'-part([0-9]+)\.jsonl')   # as scrub_capture.session_parts
         more = dict(sorted((int(m[1]), os.path.join(self.logs, f)) for f in os.listdir(self.logs) if (m := rx.fullmatch(f))))
         more.pop(1, None)   # part 1 is the .jsonl without a number
         self.parts = [(1, base + '.jsonl')] + sorted(more.items())   # (part number as recorded, path)
@@ -229,10 +236,15 @@ class Session:
         return zones(self.recs, areas())
 
 
+OPENERS = {0x0002: 'login', 0x000f: 'instance'}   # as scrub_capture.Scrubber._kind
+
+
 def load(parts):
-    """(records, complete): records of all (part number, path) as (part, seq, t s, s2c, conn, id, bytes); lines without
-    bytes (headers) are skipped, unreadable ones counted; complete is False if a part could not be opened."""
-    out, bad, complete = [], 0, True
+    """(records, complete): records of all (part number, path) as (part, seq, t s, s2c, conn, id, bytes, nz); lines
+    without bytes (headers) are skipped, unreadable ones counted; complete is False if a part could not be opened.
+    nz: not for zones, as the session summary: a login connection's record (the kind is decided at the connection's
+    first C2S record, as scrub_capture.Scrubber._kind) or a t that is not a whole number of ms."""
+    out, bad, complete, kind = [], 0, True, {}
     for part, f in parts:
         try:
             with open(f, encoding='utf-8', errors='replace') as lines:
@@ -246,7 +258,10 @@ def load(parts):
                         if not (type(seq) is int and type(cn) is int and type(t) in (int, float) and d in ('S2C', 'C2S')
                                 and abs(t) < 1e15 and math.isfinite(t)):   # not bool, null, NaN or a huge number
                             raise TypeError
-                        out.append((part, seq, t / 1000, d == 'S2C', cn, int.from_bytes(b[:2], 'big') if len(b) >= 2 else -1, b))
+                        mid = int.from_bytes(b[:2], 'big') if len(b) >= 2 else -1
+                        if d == 'C2S' and cn not in kind:
+                            kind[cn] = OPENERS.get(mid) if r.get('framed') == ('send' if mid == 0x000f else 'flush') else None
+                        out.append((part, seq, t / 1000, d == 'S2C', cn, mid, b, kind.get(cn) == 'login' or type(t) is not int))
                     except (ValueError, KeyError, TypeError, OverflowError, RecursionError): bad += 1
         except OSError as e:
             print(f"capq: part {part} unreadable, skipped ({e})", file=sys.stderr); complete = False
@@ -277,12 +292,9 @@ def zones(recs, ar):
     """One zone per area info (S2C 0x001d) on an instance connection, as capture_summary's zone index: it runs to that
     connection's next C2S 0x000f or 0x001d; sorted by start time. from/to: (part, seq) of its first and last record.
     level: as sent (None if cut off); own_level: the level that applies (sent 0 = WorldAreas.AreaLevel)."""
-    out, cur, seen, login = [], {}, set(), set()
-    for part, seq, t, s2c, cn, mid, b in recs:
-        if cn not in seen:
-            seen.add(cn)
-            if not s2c and mid == 0x0002: login.add(cn)   # a login connection opens with C2S 0x0002
-        if cn in login: continue
+    out, cur = [], {}
+    for part, seq, t, s2c, cn, mid, b, nz in recs:
+        if nz: continue
         if (s2c and mid == 0x001d) or (not s2c and mid == 0x000f):
             if cn in cur: cur[cn]['end'] = t   # the time this zone ended (for ents)
         if s2c and mid == 0x001d:
@@ -312,7 +324,8 @@ def create(b):
 
 
 def label(K, s2c, mid):
-    e = K.get(f"{'S2C' if s2c else 'C2S'} 0x{mid:04x}"); return (e or {}).get('name', ''), bool((e or {}).get('noise'))
+    e = K.get(f"{'S2C' if s2c else 'C2S'} 0x{mid:04x}") or {}; n = e.get('name')
+    return (n if isinstance(n, str) else ''), e.get('noise') is True   # a hand-edited file may hold other types
 
 
 def opt(args, key, default=None, conv=float):
@@ -335,6 +348,8 @@ USAGE = {'zones': (0, 0), 'ents': (0, 1), 'win': (2, 2), 'ids': (0, 0), 'find': 
 
 
 def main(argv):
+    for s in (sys.stdout, sys.stderr):   # a name the console code page lacks must not stop the output half way
+        if hasattr(s, 'reconfigure'): s.reconfigure(errors='backslashreplace')
     argv = list(argv); configure(argv)
     zone = opt(argv, '--zone', None, int); conn = opt(argv, '--conn', None, int)
     head = opt(argv, '--head', 48, int); dec = flag(argv, '--dec'); allm = flag(argv, '--all')
@@ -371,27 +386,29 @@ def main(argv):
                   f"area {area} {e['aname'][0]} ({e['aname'][1]}) lvl {lv} msgs {e['n']}")
     elif cmd == 'ents':
         flt = args[0] if args else ''; N = names(); live, done = {}, []
-        for part, seq, t, s2c, cn, mid, b in sel:
+        for part, seq, t, s2c, cn, mid, b, _ in sel:
             if (s2c and mid == 0x001d) or (not s2c and mid == 0x000f):   # the zone ends: so does what is still in it
                 for k in [k for k in live if k[0] == cn]:
-                    v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], t, v[2], v[3], True]))
+                    v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], t, v[2], v[3], 'zone end']))
             if s2c and mid == 0x02cb and len(b) >= 16:
                 eid, typ = create(b)
-                if (cn, eid) in live: done.append(((cn, eid), live[(cn, eid)]))   # id reused: keep the earlier lifetime
+                if (v := live.get((cn, eid))) is not None:   # id reused: the earlier object is gone by now
+                    done.append(((cn, eid), v if v[1] is not None else [v[0], t, v[2], v[3], 'replaced']))
                 live[(cn, eid)] = [t, None, N.get(typ, f'?{typ:08x}'), seq, False]
             elif s2c and mid == 0x02cd and len(b) >= 6:
                 k = (cn, decoders.oid(b))
                 if k in live and live[k][1] is None: live[k][1] = t
-        if zone is not None and 'end' in e:   # --zone: what is left when the zone ends ends with it
+        end = e.get('end', e['last'] if any(x['first'] > e['last'] for x in Z) else None) if zone is not None else None
+        if end is not None:   # --zone: what is left when the zone ends (or the game moved on) ends with it
             for k in list(live):
-                v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], e['end'], v[2], v[3], True]))
-        for (cn, eid), (a, z, n, seq, end) in sorted(done + list(live.items()), key=lambda x: (x[1][0], x[1][3])):
+                v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], end, v[2], v[3], 'zone end']))
+        for (cn, eid), (a, z, n, seq, why) in sorted(done + list(live.items()), key=lambda x: (x[1][0], x[1][3])):
             if flt.lower() in n.lower():
-                to = 'alive' if z is None else f"{z:9.3f} ({z - a:7.3f} s){' zone end' if end else ''}"
+                to = 'alive' if z is None else f"{z:9.3f} ({z - a:7.3f} s){' ' + why if why else ''}"
                 print(f"conn {cn:3} {eid:#08x} {a:9.3f} ({S.vt(a)}) -> {to} seq {seq} {n}")
     elif cmd == 'win':
         N = names(); nm = {}; folded = collections.Counter()
-        for part, seq, t, s2c, cn, mid, b in sel:
+        for part, seq, t, s2c, cn, mid, b, _ in sel:
             if s2c and mid == 0x02cb and len(b) >= 16: eid, typ = create(b); nm[(cn, eid)] = N.get(typ, f'?{typ:08x}')
             if not a <= t <= z: continue
             lab, noise = label(K, s2c, mid); d = 'S>C' if s2c else 'C>S'
@@ -406,7 +423,7 @@ def main(argv):
         for (s2c, mid), n in sorted(c.items(), key=lambda x: -x[1]):
             print(f"{'S>C' if s2c else 'C>S'} {f'0x{mid:04x}' if mid >= 0 else '0x????'} {n:8} {label(K, s2c, mid)[0]}")
     else:   # find (USAGE allows no other command)
-        for part, seq, t, s2c, cn, m, b in sel:
+        for part, seq, t, s2c, cn, m, b, _ in sel:
             if m == mid:
                 body = decoders.decode(s2c, b) if dec else None
                 print(f"{t:9.3f} {S.vt(t)} #{cn} {'S>C' if s2c else 'C>S'} seq {seq} len {len(b)} "

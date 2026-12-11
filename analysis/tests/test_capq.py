@@ -105,7 +105,7 @@ class Session(unittest.TestCase):
         c.execute("create table MonsterVarieties (Id text)"); c.execute("insert into MonsterVarieties values (?)", (MONSTER,))
         c.commit(); c.close()
         typ = capq.H(MONSTER + "@5")
-        recs = [(1, 1, "C2S", msg(0x0002, b'\0')),   # a login connection: never a zone
+        recs = [(1, 1, "C2S", msg(0x0002, b'\0')),   # a login connection (flushed 0x0002 first): never a zone
                 (1, 1, "S2C", area_msg(1, 0x5678, 99)),
                 (2, 2, "S2C", area_msg(2, 0x1234, 0)),
                 (2, 1500, "S2C", create_msg(0x10, typ, 1, 2)),
@@ -114,7 +114,8 @@ class Session(unittest.TestCase):
                 (3, 5000, "S2C", area_msg(3, 0x5678, 81))]
         with open(os.path.join(logs, "capture-20000101-000000.jsonl"), "w", encoding="utf-8") as f:
             for seq, (conn, t, d_, b) in enumerate(recs[:5]):
-                f.write(json.dumps({"seq": seq, "t": t, "dir": d_, "conn": conn, "len": len(b), "hex": b.hex()}) + "\n")
+                f.write(json.dumps({"seq": seq, "t": t, "dir": d_, "conn": conn, "len": len(b), "hex": b.hex(),
+                                    **({"framed": "flush"} if d_ == "C2S" else {})}) + "\n")
         with open(os.path.join(logs, "capture-20000101-000000-part2.jsonl"), "w", encoding="utf-8") as f:
             for seq, (conn, t, d_, b) in enumerate(recs[5:], 5):
                 f.write(json.dumps({"seq": seq, "t": t, "dir": d_, "conn": conn, "len": len(b), "hex": b.hex()}) + "\n")
@@ -213,11 +214,11 @@ class Session(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             out = self.run_cli("zones")
         self.assertIn("part(s) 2 missing", err.getvalue()); self.assertIn("conn   3 part 3", out)   # its real number
-        for odd in ("-part1", "-part02", "-part99999999999"):   # part1 is the base file; odd names are not parts
+        for odd in ("-part1", "-part02", "-part99999999999"):   # part1 is the base file; 02 is part 2 as in the summary
             open(os.path.join(logs, f"capture-20000101-000000{odd}.jsonl"), "w").close()
         with contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertIn("3 part(s), 7 records", self.run_cli("zones"))
-        self.assertIn("part(s) 2, 4-99999999998 missing", err.getvalue())
+            self.assertIn("4 part(s), 7 records", self.run_cli("zones"))
+        self.assertIn("part(s) 4-99999999998 missing", err.getvalue())
         for odd in ("-part1", "-part02", "-part99999999999"): os.remove(os.path.join(logs, f"capture-20000101-000000{odd}.jsonl"))
         os.remove(os.path.join(self.cache, "capture-20000101-000000.bin"))   # else the cached records are used
         real = open
@@ -269,42 +270,48 @@ class Session(unittest.TestCase):
                 f.write(json.dumps({"seq": seq, "t": t, "dir": "S2C", "conn": 2, "len": len(b), "hex": b.hex()}) + "\n")
         out = self.run_cli("ents", "--conn", "2").splitlines()
         self.assertEqual(len(out), 3); self.assertIn("(  2.500 s)", out[0])
-        self.assertIn("6.000", out[1]); self.assertIn("alive", out[1]); self.assertIn("7.000", out[2])
+        self.assertIn("6.000", out[1]); self.assertIn("(  1.000 s) replaced", out[1])   # the id's next create ends it
+        self.assertIn("7.000", out[2]); self.assertIn("alive", out[2])
 
     def test_zone_visits(self):   # two area messages on one connection: two zones, numbered as the session summary
         logs = self.args[1]
-        recs = [(9, "C2S", msg(0x000f, b'')), (10, "S2C", area_msg(5, 0x1234, 0)), (11, "S2C", create_msg(0x10, 1, 0, 0)),
-                (12, "C2S", msg(0x000f, b'')), (13, "S2C", area_msg(6, 0x5678, 81)), (14, "S2C", create_msg(0x10, 2, 0, 0)),
-                (15, "S2C", area_msg(7, 0x5678, 81)[:-15])]   # cut before the level: still a zone, level unknown
+        S, C = "S2C", "C2S"
+        recs = [(5, 9, C, msg(0x000f, b''), "send"), (5, 10, S, area_msg(5, 0x1234, 0), None), (5, 11, S, create_msg(0x10, 1, 0, 0), None),
+                (5, 12, C, msg(0x000f, b''), "send"), (5, 13, S, area_msg(6, 0x5678, 81), None), (5, 14, S, create_msg(0x10, 2, 0, 0), None),
+                (5, 15, S, area_msg(7, 0x5678, 81)[:-15], None),   # cut before the level: still a zone, level unknown
+                (8, 16, S, area_msg(8, 0x1234, 0), None), (8, 16, S, create_msg(0x11, 1, 0, 0), None),
+                (8, 17, C, msg(0x0002, b'\0'), "flush"),   # before the login: a zone
+                (9, 18, C, msg(0x0002, b'\0'), "send"), (9, 19, S, area_msg(9, 0x5678, 81), None)]   # not flushed: not a login
         with open(os.path.join(logs, "capture-20000101-000000-part3.jsonl"), "w", encoding="utf-8") as f:
-            for seq, (t, d_, b) in enumerate(recs, 7):
-                f.write(json.dumps({"seq": seq, "t": t * 1000, "dir": d_, "conn": 5, "len": len(b), "hex": b.hex(),
-                                    **({"kept": 2} if d_ == "C2S" else {})}) + "\n")
+            for seq, (cn, t, d_, b, fr) in enumerate(recs, 7):
+                f.write(json.dumps({"seq": seq, "t": t * 1000, "dir": d_, "conn": cn, "len": len(b), "hex": b.hex(),
+                                    **({"framed": fr} if fr else {})}) + "\n")
         out = self.run_cli("zones").splitlines()[1:]
-        self.assertEqual([("conn   5" in x, x.split(" area ")[1][:6]) for x in out],
-                         [(False, "0x1234"), (False, "0x5678"), (True, "0x1234"), (True, "0x5678"), (True, "0x5678")])
+        got = [(int(x.split()[2]), x.split(" area ")[1][:6]) for x in out]
+        self.assertEqual(got, [(2, "0x1234"), (3, "0x5678"), (5, "0x1234"), (5, "0x5678"), (5, "0x5678"), (8, "0x1234"), (9, "0x5678")])
         self.assertIn("lvl ? msgs 1", out[4])
         out = self.run_cli("ents", "--zone", "3").splitlines()
         self.assertEqual(len(out), 1); self.assertIn("(  1.000 s) zone end", out[0])
         self.assertEqual(len(self.run_cli("ids", "--zone", "4").splitlines()), 2)   # its 0x001d and create only
+        self.assertIn("zone end", self.run_cli("ents", "--zone", "6"))   # conn 8 went quiet, a later zone started
         up = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         sys.path[:0] = [up, os.path.join(up, "capture-recorder")]
         import capture_summary
         with contextlib.redirect_stdout(io.StringIO()):
             sm = capture_summary.summarize(os.path.join(logs, "capture-20000101-000000.jsonl"))
-        # conn 1: this fixture's login record lacks the recorder's framing fields, which the summary's login test reads
-        self.assertEqual([(z["conn"], z.get("area_hash")) for z in sm["zones"] if z["conn"] != 1],
-                         [(2, "0x1234"), (3, "0x5678"), (5, "0x1234"), (5, "0x5678"), (5, "0x5678")])
+        self.assertEqual([(z["conn"], z.get("area_hash")) for z in sm["zones"]], [(c, f"0x{h[2:]}") for c, h in got])
 
     def test_odd_inputs(self):
         logs = self.args[1]
         with contextlib.redirect_stdout(io.StringIO()):
             for argv in (["find", "-1"], ["find", "1ffff"], ["win", "10", "0"]):   # checked before the session loads
                 self.assertEqual(capq.main(["no-such-session", *argv, *self.args]), 2)
-        with contextlib.redirect_stderr(io.StringIO()) as err:   # a later part's path: the whole session
-            self.assertIn("2 part(s), 7 records", self.run_cli("zones"))
-            capq.main([os.path.join(logs, "capture-20000101-000000-part2.JSONL"), "zones", *self.args])
-        self.assertIn("is a part of capture-20000101-000000", err.getvalue())
+        for name in (os.path.join(logs, "capture-20000101-000000-part2.JSONL"), "20000101-000000-part2"):   # the whole session
+            out = io.StringIO()
+            with contextlib.redirect_stderr(io.StringIO()) as err, contextlib.redirect_stdout(out):
+                self.assertEqual(capq.main([name, "zones", *self.args]), 0)
+            self.assertIn("capture-20000101-000000: 2 part(s), 7 records", out.getvalue())
+            self.assertIn("is a part of", err.getvalue())
         b = msg(0x01c7, struct.pack('>I', 9) + bytes(6) + struct.pack('>II', 10, 20) + bytes(4) + b'\x7f\xc0\x00\x00')
         with open(os.path.join(logs, "capture-20000101-000000-part3.jsonl"), "w", encoding="utf-8") as f:
             f.write(json.dumps({"seq": 7, "t": 6000, "dir": "S2C", "conn": 3, "len": len(b), "hex": b.hex()}) + "\n")
@@ -314,6 +321,14 @@ class Session(unittest.TestCase):
                 contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertIn("create", self.run_cli("ids"))
         self.assertIn("S2C 0x02c7 not an object", err.getvalue())
+        for k in ([], {"S2C 0x02cb": {"name": 5, "noise": "no"}}):   # hand-edited: a list, or fields of other types
+            with unittest.mock.patch.object(capq, "read_json", return_value=k), contextlib.redirect_stderr(io.StringIO()):
+                out = self.run_cli("win", "0", "10")
+            self.assertIn("0x02cb", out); self.assertNotIn(" 5", out.split("0x02cb")[1].split("\n")[0])
+        cp = io.TextIOWrapper(io.BytesIO(), encoding="cp1252")   # a console without the character
+        with unittest.mock.patch.object(capq.sys, "stdout", cp), unittest.mock.patch.object(capq, "areas", lambda: {0x1234: ("T", "Caf\u00e9\u4e2d", 1)}):
+            self.assertEqual(capq.main(["20000101-000000", "zones", *self.args]), 0)
+        cp.flush(); self.assertIn(b"Caf\xe9\\u4e2d", cp.buffer.getvalue())
         local = os.path.join(self.tmp.name, "capq.local.json"); capq.LOCAL = local
         with open(local, "w", encoding="utf-8-sig") as f: f.write('{"cache": "c2"}')   # PowerShell 5 writes a BOM
         capq.configure([]); self.assertEqual(capq.CFG["cache"], os.path.normpath(os.path.join(capq.HERE, "c2")))
@@ -356,8 +371,9 @@ class Session(unittest.TestCase):
             capq.write_cache(os.path.join(self.tmp.name, "x.bin"), (), [object()])
         self.assertEqual([f for f in os.listdir(self.tmp.name) if f.endswith(".tmp")], [])
         old = os.path.join(self.tmp.name, "y.bin.123.tmp"); open(old, "w").close(); os.utime(old, (0, 0))   # a killed capq's
+        mine = os.path.join(self.tmp.name, "notes.tmp"); open(mine, "w").close(); os.utime(mine, (0, 0))   # someone else's
         capq.write_cache(os.path.join(self.tmp.name, "x.bin"), (), [1])
-        self.assertFalse(os.path.exists(old))
+        self.assertFalse(os.path.exists(old)); self.assertTrue(os.path.exists(mine))
 
     def test_cache(self):
         self.assertIn("7 records", self.run_cli("zones"))
