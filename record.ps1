@@ -120,9 +120,10 @@ $part = 1; $cur = $records; $labels = @{}; $results = @{}
 function PartFile($k) { if ($k -eq 1) { $records } else { "$p-part$k.jsonl" } }
 function PartText($k) { "part $k" + $(if ($labels[$k]) { " ($($labels[$k]))" } else { '' }) }
 
-function Check($file = $cur) {
+function Check($file = $cur, [switch]$Recording) {
     if (-not (Test-Path $file) -or (Get-Item $file).Length -eq 0) { Say 'Nothing recorded yet in this part.' Yellow; return 2 }
-    $out = @(Py (Join-Path $here 'check_capture.py') $file)
+    $opt = @(); if ($Recording) { $opt += '--recording' }   # the markers file is scrubbed at S: checked then
+    $out = @(Py (Join-Path $here 'check_capture.py') @opt $file)
     $code = $LASTEXITCODE
     Say ''
     foreach ($l in $out) { Say "  $l" $(if ($l -match '^OK') { 'Green' } elseif ($l -match '^(LEAK|UNVERIFIED|NOLIST)') { 'Red' } else { 'Yellow' }) }
@@ -198,7 +199,7 @@ function Marker {
     if ($ignored) { Say "$ignored key(s) typed after Enter ignored." Yellow }
     if ($stop) { Say "Marker $n saved; stopping." Green; return 'S' }
     $label = $typed.Trim()
-    if ('S', 'N', 'C', 'M' -contains $label) { return $label.ToUpper() }
+    if ('S', 'N', 'C', 'M' -ccontains $label) { return $label }   # upper case only: a label 's' stays a label
     $shown = ''
     if ($label -and (Poll) -ne 'recording') { Say "Label not saved: the game closed while you typed it; marker $n is saved." Yellow; return '' }
     if ($label) {
@@ -244,7 +245,7 @@ function NextPart {
     if ($r.error) { Py (Join-Path $here 'scrub_capture.py') --no-text $doneFile | ForEach-Object { Say "  $_" } }   # run.py writes the .log
     Py (Join-Path $here 'capture_decode.py') $doneFile | Out-Null
     Say "Check of $(PartText $done):"
-    $results[$done] = Check $doneFile
+    $results[$done] = Check $doneFile -Recording
     Banner
 }
 
@@ -267,7 +268,7 @@ try {
                 }
             }
             if ($key -eq 'S' -or $ctrlC) { $userStop = $true; break }
-            if ($key -eq 'C') { Check | Out-Null; Say ''; Say "Recording part $part ... (M = marker, N = next item, C = check, S = stop)" }
+            if ($key -eq 'C') { Check -Recording | Out-Null; Say ''; Say "Recording part $part ... (M = marker, N = next item, C = check, S = stop)" }
             if ($key -eq 'N') {
                 if ($state -ne 'recording') { Say "Not recording$(if ($state -eq 'waiting') { ' yet: start the game first' } else { ': the game closed' })." Yellow } else { NextPart }
             }
@@ -300,6 +301,9 @@ foreach ($f in @(Get-ChildItem "$p-part*.jsonl" -ErrorAction SilentlyContinue)) 
 $parts = @(1..$part | ForEach-Object { PartFile $_ } | Where-Object { Test-Path $_ })   # run.py drops an empty last part
 if (-not $parts) {
     Say 'Nothing was recorded (the game was never started, or the recorder failed).' Yellow
+    if (Test-Path "$p.markers.txt") {   # markers with no records to place them in, never scrubbed: removed
+        Remove-Item "$p.markers.txt" -ErrorAction SilentlyContinue; Say 'Its markers file was deleted.' Yellow
+    }
     if (Test-Path "$p.err.txt") { Get-Content "$p.err.txt" | Select-Object -Last 10 | ForEach-Object { Say "  $_" Yellow } }
     Read-Host 'Press Enter to close this window' | Out-Null
     exit 1

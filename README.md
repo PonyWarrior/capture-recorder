@@ -225,8 +225,10 @@ within about 0.3 s of the press, or when a running C check or N ends if you pres
 marker is saved start its label (Enter ends it, Backspace edits it, up to 200 characters; keys still waiting after
 Enter are ignored, not run); Ctrl+C stops the recording, also at the
 label prompt (AltGr+C types a character). After the game closed, M and N are refused (also typed as the label), and a label typed while it closed
-is not saved (the marker is). S, N, C or M typed alone as the label runs
-that key right after it (M: the next marker). The session
+is not saved (the marker is). S, N, C or M typed alone (upper case) as the label runs
+that key right after it (M: the next marker). The markers file is scrubbed and checked at S: C and N leave it out. A
+marker time more than a day before the recording or two days after it is kept but not placed, and the summary cuts a
+label to 200 characters. If nothing was recorded, the markers file is deleted. The session
 text lists the first 200 zones and markers (all are in the `.summary.json`); in a sampled part (`--samples K`) the
 zones cover the kept records only.
 

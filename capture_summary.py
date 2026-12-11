@@ -77,6 +77,7 @@ def area(b):
 
 
 DAY_MS = 86_400_000
+LABEL_MAX = 200   # record.ps1's label cap
 MAX_VIDEO_MS = 2 * DAY_MS   # no OBS recording of one session is that long
 
 
@@ -115,12 +116,16 @@ def markers(base, t0):
         if m["marker"] in by_n:
             continue
         time = m["time"] if isinstance(m["time"], str) and scrub_capture.ISO_TIME.fullmatch(m["time"]) else None   # as written: no other text
-        by_n[m["marker"]] = {"marker": m["marker"], "label": label, "time": time,
-                             "t": ms_since(t0, time), "part": None, "seq": None}
+        t = ms_since(t0, time)
+        if t is not None and not -DAY_MS <= t <= MAX_VIDEO_MS:   # a clock jump or a hand edit: not placed
+            t = None
+        by_n[m["marker"]] = {"marker": m["marker"], "label": label, "time": time, "t": t, "part": None, "seq": None}
         out.append(by_n[m["marker"]])
     for n, label in labels.items():
         if n in by_n:
             by_n[n]["label"] = label
+    for m in out:   # record.ps1 takes 200 characters: a longer label is a hand edit
+        m["label"] = m["label"][:LABEL_MAX]
     return out
 
 

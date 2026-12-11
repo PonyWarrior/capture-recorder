@@ -820,6 +820,14 @@ class Summary(unittest.TestCase):
                 Path(f"{base}.markers.txt").write_text(text, encoding="utf-8")
                 self.assertTrue(any(s == "LEAK" and ".markers.txt" in t
                                     for s, t in check_capture.check_path(Path(f"{base}.jsonl"))), text)
+            # while recording (C, N) the markers file is not checked yet, and run.py's close leaves it to record.ps1
+            self.assertFalse([x for x in check_capture.check_path(Path(f"{base}.jsonl"), recording=True)
+                              if x[0] == "LEAK" and ".markers.txt" in x[1]])
+            with tempfile.TemporaryDirectory() as d2:   # on copies: the scrub rewrites the records it learns names from
+                for e in (".jsonl", "-part2.jsonl", ".markers.txt"):
+                    shutil.copy(f"{base}{e}", Path(d2) / f"c{e}")
+                quiet(lambda: scrub_capture.scrub_files([Path(d2) / "c.jsonl", Path(d2) / "c-part2.jsonl"], skip=(".markers.txt",)))
+                self.assertEqual((Path(d2) / "c.markers.txt").read_text(encoding="utf-8"), text)
             scrub_capture.scrub_files([Path(f"{base}.jsonl"), Path(f"{base}-part2.jsonl")])
             lines = Path(f"{base}.markers.txt").read_text(encoding="utf-8").splitlines()
             self.assertNotIn("Mark_Name", repr([json.loads(x, object_pairs_hook=list, parse_int=str) for x in lines if x and x[0] == "{" and len(x) < 9000]))   # duplicate keys too
@@ -891,7 +899,7 @@ class Summary(unittest.TestCase):
             write_jsonl(Path(f"{base}.jsonl"), recs + [{k: v for k, v in rec(7, 2, "S2C", b"\x12\x34").items() if k != "t"}])
             sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
             self.assertEqual([(m["marker"], m["label"], m["t"], m["seq"]) for m in sm["markers"]][0], (1, "x", 3, 6))
-            self.assertGreater(sm["markers"][1]["t"], 10 ** 14); self.assertEqual(sm["markers"][1]["seq"], 5)
+            self.assertEqual((sm["markers"][1]["t"], sm["markers"][1]["seq"]), (None, None))   # past 2 days: not placed
             # the session text on a console without the label's character (record.ps1 reads it piped)
             env = dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
             res = subprocess.run([sys.executable, str(SCRIPTS / "capture_summary.py"), f"{base}.jsonl"], env=env,
@@ -920,6 +928,22 @@ class Summary(unittest.TestCase):
             sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
             self.assertEqual(sm["markers"], [])
             Path(f"{base}.markers.txt").rmdir()
+            # a BOM in the middle of the file (files joined); full-width digits are no time; a label past 200 is cut
+            Path(f"{base}.markers.txt").write_text(
+                json.dumps({"marker": 1, "time": at(4)}) + "\n\ufeff" + json.dumps({"marker": 2, "time": at(4), "label": "y" * 10000})
+                + "\n" + json.dumps({"marker": 3, "time": at(4).replace("0", "\uff10")}, ensure_ascii=False) + "\n",
+                encoding="utf-8")
+            sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual([(m["marker"], len(m["label"]), m["time"] is None) for m in sm["markers"]],
+                             [(1, 0, False), (2, 200, False), (3, 0, True)])
+        # a line that is not JSON is scrubbed in place; it is blanked only if a \\u escape still spells a name
+        names = {"Bobby", "Tim"}
+        text = "note C:\\Users\\Tester\\updates\\x.txt\nBobby said \\u then left\n\\u0054im was here {\n"
+        with unittest.mock.patch.dict(os.environ, {"USERPROFILE": r"C:\Users\Tester"}):
+            out = scrub_capture.scrub_markers(text, names)
+        lines = out.split("\n")
+        self.assertNotIn("Tester", lines[0]); self.assertIn("updates\\x.txt", lines[0])
+        self.assertEqual(lines[1], "XXXXX said \\u then left"); self.assertEqual(lines[2], "")
         # learned names inside the keys ("Mark" in marker, "Tim" in time, "abe" in label): only the values are scrubbed
         line = json.dumps({"marker": 1, "time": at(4), "label": "Tim box"}) + "\n"
         names = {"Mark", "Tim", "abe"}

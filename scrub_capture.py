@@ -38,7 +38,7 @@ HEX_RUN = re.compile(rb"[0-9a-fA-F]{32,}")
 SIBLINGS = (".log", ".out.txt", ".err.txt", ".timeline.txt", ".summary.txt", ".parts.txt",
             ".summary.json", ".session.txt", ".obs.txt", ".markers.txt")
 LOCAL = (".summary.json", ".session.txt", ".obs.txt")   # written by our tools: no home folder or user name allowed
-ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
+ISO_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z")
 
 
 def local_identity():
@@ -387,10 +387,10 @@ def scrub_text(text, names):
     return "".join(pieces) + text[at:]
 
 
-def marker_obj(line, first=False):
+def marker_obj(line):
     """The line as a dict if it has record.ps1's shape (keys marker/time/label once each, int or str values), else
     None: any other line (duplicate keys, nested values, other keys) is scrubbed and checked as raw text."""
-    raw = line.lstrip("\ufeff") if first else line
+    raw = line.lstrip("\ufeff")   # a BOM on any line (two writers, files joined), as json_value
     try:
         pairs = json.loads(raw, object_pairs_hook=Pairs)
     except (ValueError, RecursionError):   # not JSON, a number too long for int(), nesting too deep
@@ -465,7 +465,7 @@ def marker_text(text):
     UTC timestamps so learned names like 'Mark' or 'Tim' don't match the structure itself."""
     out = []
     for i, line in enumerate(text.split("\n")):   # not splitlines(): U+2028 in a label is no line end
-        m = marker_obj(line, first=i == 0)
+        m = marker_obj(line)
         if m is None:
             if line.strip():
                 out.append(line)
@@ -481,16 +481,21 @@ def scrub_markers(text, names):
     """Scrub learned names and local paths in .markers.txt values without corrupting JSON keys or timestamps."""
     out = []
     for i, line in enumerate(re.findall(r"[^\n]*\n|[^\n]+$", text)):   # \n only, as marker_text
-        m = marker_obj(line, first=i == 0)
+        m = marker_obj(line)
         if m is None:
             text_line = scrub_local(scrub_text(line, names))
             if any(scrub_local(scrub_text(s, names)) != s for s in json_strings(line)):   # a name in \u escapes
                 eol = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
                 v = json_value(line)
-                try:   # a line that does not parse, or is too deep to rebuild: blanked
-                    text_line = (scrub_json(v, names) if v is not None else "") + eol
-                except RecursionError:
-                    text_line = eol
+                if v is None:   # not JSON (or nested past the parser's limit): blanked only if the scrubbed line,
+                    d = UNESCAPE.sub(lambda m: chr(int(m[1], 16)), text_line)   # its \u escapes decoded, still has a hit
+                    if scrub_local(scrub_text(d, names)) != d:
+                        text_line = eol
+                else:
+                    try:
+                        text_line = scrub_json(v, names) + eol
+                    except RecursionError:   # too deep to rebuild: blanked
+                        text_line = eol
             out.append(text_line)
             continue
         changed = False
@@ -549,11 +554,12 @@ def part_number(path):
     return int(m.group(1)) if m else 1
 
 
-def scrub_files(paths, scrubber=None, context=None, texts=True):
+def scrub_files(paths, scrubber=None, context=None, texts=True, skip=()):
     """Scrub capture files of one session and (texts) their sibling text files in place, learning from all of them
     first (a name learned in part 3 is blanked in part 1). context: other files of the session, read only (default:
     every other existing part of the session, e.g. the part still being recorded). Two passes over the files, one
-    record in memory at a time (parts in order = records in seq order). Returns the Counter of changed rules."""
+    record in memory at a time (parts in order = records in seq order). skip: text file endings left alone.
+    Returns the Counter of changed rules."""
     paths = [Path(p) for p in paths]
     if context is None:
         context = [p for p in session_parts(paths[0]) if p not in paths] if paths else []
@@ -591,7 +597,7 @@ def scrub_files(paths, scrubber=None, context=None, texts=True):
         os.replace(tmp, p)
     for path in paths:
         stem = str(path.with_suffix(""))
-        for ext in SIBLINGS if texts else ():
+        for ext in [e for e in SIBLINGS if e not in skip] if texts else ():
             p = Path(stem + ext)
             if p.is_file() and (s.names or ext in LOCAL or ext == ".markers.txt"):
                 t = p.read_text(encoding="utf-8", errors="replace")

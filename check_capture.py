@@ -151,8 +151,9 @@ def slim(path, scrubber, count):
                 yield {f: r[f] for f in ("seq", "conn", "dir", "framed", "kept") if f in r} | {"hex": r["hex"][:8], "slim": 1}
 
 
-def check_path(path):
-    """check() on one capture file (one part), with its session's other parts and its sibling text files."""
+def check_path(path, recording=False):
+    """check() on one capture file (one part), with its session's other parts and its sibling text files.
+    recording: the session is still recording, so its .markers.txt (scrubbed at the stop) is not checked yet."""
     path = Path(path)
     recs = scrub_capture.read(path)   # only the last line may be half written (still recording)
     # the session's other parts (run.py --rotate-file): connection kinds and the "recorded yet" checks span them
@@ -161,7 +162,7 @@ def check_path(path):
     context = list(slim(path, s, n))
     stem = str(path.with_suffix(""))
     texts = {Path(stem + e).name: Path(stem + e).read_text(encoding="utf-8", errors="replace")
-             for e in scrub_capture.SIBLINGS if Path(stem + e).is_file()}
+             for e in scrub_capture.SIBLINGS if Path(stem + e).is_file() and not (recording and e == ".markers.txt")}
     head = scrub_capture.header(path)
     hp = head.get("path") if isinstance(head, dict) and isinstance(head.get("path"), str) else None
     return [client(head)] + check(recs, texts, context, s.names, n[0], header_path=hp)
@@ -200,7 +201,8 @@ def status(res):
 
 
 def main():
-    res = check_path(sys.argv[1])
+    args = sys.argv[1:]
+    res = check_path(next(a for a in args if a != "--recording"), recording="--recording" in args)
     for st, text in res:
         print(f"{st:4}  {text}")
     return status(res)
