@@ -58,6 +58,30 @@ def now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def extract_devkit(data, tools_dir):
+    """Extract frida-gumjs.h and libfrida-gumjs.a (matching plain or './'-prefixed tar entries) atomically."""
+    wanted = {"frida-gumjs.h", "libfrida-gumjs.a"}
+    found = {}
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:xz") as archive:
+        for member in archive.getmembers():
+            norm = member.name[2:] if member.name.startswith("./") else member.name
+            if norm in wanted and member.isfile():
+                found[norm] = member
+        if set(found) != wanted:
+            missing = ", ".join(sorted(wanted - set(found)))
+            raise SystemExit(f"unexpected Frida development kit contents (missing {missing})")
+        tools_path = Path(tools_dir)
+        tools_path.mkdir(parents=True, exist_ok=True)
+        for member_name, member in found.items():
+            stream = archive.extractfile(member)
+            if stream is None:
+                raise SystemExit("unexpected Frida development kit contents")
+            target = tools_path / member_name
+            tmp = target.with_name(member_name + ".tmp")
+            tmp.write_bytes(stream.read())
+            tmp.replace(target)
+
+
 def prepare():
     if sys.platform != "linux" or platform.machine() != "x86_64":
         raise SystemExit("the Proton recorder currently supports Linux x86_64")
@@ -71,25 +95,17 @@ def prepare():
             data = response.read()
         if hashlib.sha256(data).hexdigest() != DEVKIT_SHA256:
             raise SystemExit("Frida development kit checksum does not match")
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:xz") as archive:
-            for member_name in ("frida-gumjs.h", "libfrida-gumjs.a"):
-                member = archive.getmember(member_name)
-                stream = archive.extractfile(member)
-                if not member.isfile() or stream is None:
-                    raise SystemExit("unexpected Frida development kit contents")
-                target = TOOLS / member_name
-                tmp = target.with_name(member_name + ".tmp")
-                tmp.write_bytes(stream.read())
-                tmp.replace(target)
+        extract_devkit(data, TOOLS)
     if not LIBRARY.exists() or LIBRARY.stat().st_mtime < SOURCE.stat().st_mtime:
         compiler = shutil.which("g++")
         if not compiler:
             raise SystemExit("g++ is required to build the Proton recorder")
         tmp = LIBRARY.with_suffix(".so.tmp")
-        subprocess.run([compiler, "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", "-Werror",
+        subprocess.run([compiler, "-shared", "-fPIC", "-O2", "-s", "-Wall", "-Wextra", "-Werror",
                         "-ffunction-sections", "-fdata-sections", str(SOURCE), "-I", str(TOOLS),
                         "-L", str(TOOLS), "-lfrida-gumjs", "-ldl", "-lm", "-lrt", "-lresolv",
-                        "-latomic", "-pthread", "-static-libstdc++", "-Wl,--gc-sections", "-o", str(tmp)],
+                        "-latomic", "-pthread", "-static-libstdc++", "-Wl,--gc-sections",
+                        "-Wl,-z,noexecstack", "-o", str(tmp)],
                        check=True)
         tmp.replace(LIBRARY)
     return LIBRARY
@@ -163,9 +179,11 @@ def recv_exact(connection, size):
 
 
 class Receiver(threading.Thread):
-    def __init__(self, path, writer):
+    def __init__(self, path, writer, redact=True):
         super().__init__(daemon=True)
         self.path, self.writer = Path(path), writer
+        self.redact = bool(redact)
+        self.verified_redact = False
         self.stop = threading.Event()
         self.listening = threading.Event()
         self.connected = threading.Event()
@@ -209,6 +227,7 @@ class Receiver(threading.Thread):
                     raise RuntimeError("capture stream belongs to another user")
                 self.connection = connection
                 self.connected.set()
+                self.send_control({"type": "config", "redact": self.redact})
                 self.writer.log_event({"attached": pid, "time": now()})
                 print(f"[capture] connected from pid {pid}", flush=True)
                 while True:
@@ -254,6 +273,8 @@ class Receiver(threading.Thread):
             return
         kind = payload.get("type")
         if kind == "records":
+            if not self.verified_redact:
+                raise RuntimeError("records arrived before agent confirmed redaction mode")
             self.writer.write(payload, binary)
             return
         if kind == "finished":
@@ -261,6 +282,11 @@ class Receiver(threading.Thread):
             return
         self.writer.log_event(message)
         if kind == "recorder":
+            agent_redact = payload.get("redact")
+            if agent_redact is not self.redact:
+                raise RuntimeError(f"agent redaction mismatch (expected redact={self.redact}, "
+                                   f"got {agent_redact!r}); aborting")
+            self.verified_redact = True
             hooks = payload.get("hooks") or {}
             print(f"[capture] agent ready: {payload.get('module')} link {payload.get('build_link_time')}, "
                   f"{len(hooks)} hooks: {', '.join(hooks)}", flush=True)
@@ -361,7 +387,7 @@ def default_proton(libraries=None):
 
 def launch_options(env, library):
     parts = [f'LD_PRELOAD={shlex.quote(str(library))}"${{LD_PRELOAD:+:$LD_PRELOAD}}"']
-    for name in ("CAPTURE_IMAGE", "CAPTURE_AGENT", "CAPTURE_SOCKET", "CAPTURE_EXE", "CAPTURE_NO_REDACT"):
+    for name in ("CAPTURE_IMAGE", "CAPTURE_AGENT", "CAPTURE_SOCKET", "CAPTURE_EXE"):
         if env.get(name):
             parts.append(f"{name}={shlex.quote(env[name])}")
     return " ".join(parts) + " %command%"
@@ -412,7 +438,7 @@ def main():
     if len(str(sock)) >= 100:
         writer.close()
         raise SystemExit("capture socket path is too long")
-    receiver = Receiver(sock, writer)
+    receiver = Receiver(sock, writer, redact=not args.no_redact)
     receiver.start()
     receiver.listening.wait(5)
     if receiver.error:
@@ -432,8 +458,6 @@ def main():
     env["CAPTURE_AGENT"] = str(AGENT)
     env["CAPTURE_SOCKET"] = str(sock)
     env["CAPTURE_EXE"] = exe.name
-    if args.no_redact:
-        env["CAPTURE_NO_REDACT"] = "1"
 
     stop = threading.Event()
 
@@ -470,7 +494,7 @@ def main():
             if game is not None and game.poll() is not None:
                 print(f"[capture] the client exited (status {game.returncode})", flush=True)
                 break
-            if game is None and receiver.closed.is_set():
+            if receiver.closed.is_set():
                 break
             time.sleep(0.2)
     finally:

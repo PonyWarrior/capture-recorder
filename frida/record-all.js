@@ -292,7 +292,7 @@ function concat(list) {
 }
 
 send({type: 'recorder', t0: new Date(t0).toISOString(), build_link_time: '0x' + LINK_TIME.toString(16), module: mod.name,
-      hooks: Object.fromEntries(Object.entries(found).map(([k, v]) => [k, {hook: rva(v.at.add(SIGS[k].hook)), fields: v.fields, first: v.first}]))});
+      redact, hooks: Object.fromEntries(Object.entries(found).map(([k, v]) => [k, {hook: rva(v.at.add(SIGS[k].hook)), fields: v.fields, first: v.first}]))});
 function finish() {
   // C2S bytes held for a message still being written: record them as they are, so nothing is lost at detach
   for (const c of conns.values()) {
@@ -319,6 +319,7 @@ if (globalThis.protonRecorder && typeof recv === 'function') {
         finish();
         stopping = true;
         if (typeof clearInterval === 'function') clearInterval(flushTimer);
+        if (typeof Interceptor !== 'undefined' && typeof Interceptor.detachAll === 'function') Interceptor.detachAll();
       }
       send({type: 'finished', seq: seq});
     });

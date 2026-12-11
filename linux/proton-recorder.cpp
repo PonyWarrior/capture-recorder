@@ -1,11 +1,12 @@
 // Linux/Proton capture loader: GumJS is preloaded into Wine before Wine replaces its main ELF image, then
-// frida/record-all.js hooks the client's network functions. This is the same preload technique LocalExile's
-// walkmap recorder uses; direct Frida attachment to a Proton/Wine process is not reliable.
+// frida/record-all.js hooks the client's network functions (direct Frida attachment to a Proton/Wine process is
+// unreliable).
 //
 // The loader waits for the client's PE image in /proc/self/maps, reads its SizeOfImage, connects to a local Unix
-// socket, loads the agent with globalThis.protonRecorder = {base, size, name}, and forwards the agent's send()
-// messages. Frame on the socket: [u32 json length][u32 binary length][json][binary]. A host->agent control frame is
-// [u32 json length][json]; "finish" makes the agent flush before the receiver closes.
+// socket, receives the receiver's initial config frame ({"type":"config","redact":...}), loads the agent with
+// globalThis.protonRecorder = {base, size, name}, and forwards the agent's send() messages. Frame on the socket:
+// [u32 json length][u32 binary length][json][binary]. A host->agent control frame is [u32 json length][json];
+// "finish" makes the agent flush and detach its hooks before the receiver closes.
 
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -169,6 +170,38 @@ static bool find_image(const char *image, uintptr_t *base_out, uint32_t *size_ou
     return false;
 }
 
+// Read the initial receiver->agent config frame ({"type":"config","redact":true|false}) before loading the JS agent
+// so the receiver owns redaction and --no-redact never sticks in Steam launch options. Defaults to redact=true.
+static bool read_initial_config(int fd, bool *redact_out) {
+    *redact_out = true;
+    struct timeval limit = {5, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+    uint32_t length = 0;
+    bool ok = read_exact(fd, &length, sizeof length) && length > 0 && length <= 64 * 1024;
+    if (ok) {
+        char *message = (char *)malloc((size_t)length + 1);
+        if (message) {
+            if (read_exact(fd, message, length)) {
+                message[length] = 0;
+                const char *key = strstr(message, "\"redact\"");
+                if (key) {
+                    const char *p = key + 8;
+                    while (*p == ' ' || *p == '\t' || *p == ':') p++;
+                    if (!strncmp(p, "false", 5)) *redact_out = false;
+                }
+            } else {
+                ok = false;
+            }
+            free(message);
+        } else {
+            ok = false;
+        }
+    }
+    struct timeval none = {0, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &none, sizeof none);
+    return ok;
+}
+
 static void *load_recorder(void *unused) {
     (void)unused;
     const char *image = getenv("CAPTURE_IMAGE");
@@ -185,6 +218,12 @@ static void *load_recorder(void *unused) {
         fprintf(stderr, "[capture-proton] no local receiver; capture disabled\n");
         return NULL;
     }
+    bool redact = true;
+    if (!read_initial_config(fd, &redact)) {
+        fprintf(stderr, "[capture-proton] receiver closed before config; capture disabled\n");
+        close(fd);
+        return NULL;
+    }
     gchar *body = NULL;
     if (!g_file_get_contents(agent, &body, NULL, NULL)) {
         fprintf(stderr, "[capture-proton] cannot read capture agent\n");
@@ -197,10 +236,7 @@ static void *load_recorder(void *unused) {
         exe_name = slash ? slash + 1 : image;
     }
     gchar *escaped_name = g_strescape(exe_name, NULL);
-    const char *no_redact_env = getenv("CAPTURE_NO_REDACT");
-    const char *no_redact = (no_redact_env && *no_redact_env && strcmp(no_redact_env, "0") != 0)
-                                ? "globalThis.RECORD_NO_REDACT = true;\n"
-                                : "";
+    const char *no_redact = redact ? "" : "globalThis.RECORD_NO_REDACT = true;\n";
     gchar *source = g_strdup_printf(
         "globalThis.protonRecorder={base:'0x%lx',size:%u,name:\"%s\"};\n%s%s",
         (unsigned long)base, size, escaped_name, no_redact, body);

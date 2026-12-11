@@ -388,7 +388,7 @@ delete globalThis.SAME_BAD;
     o += sig.pattern.split(' ').length + 0x40;
   }
   const hooks = {}, sent = [];
-  let recvCb = null, cleared = false;
+  let recvCb = null, cleared = false, detached = false;
   const ctx = {
     protonRecorder: {base: '0x0', size: 0x80000, name: 'PathOfExileSteam.exe'},
     ptr: s => new P(parseInt(s, 16)),
@@ -402,13 +402,14 @@ delete globalThis.SAME_BAD;
         return hits;
       },
     },
-    Interceptor: {attach(p, cb) { hooks[p.a] = cb; }},
+    Interceptor: {attach(p, cb) { hooks[p.a] = cb; }, detachAll() { detached = true; }},
     send: (msg, data) => sent.push([msg, data]),
     recv: cb => { recvCb = cb; },
     setInterval: () => 42,
     clearInterval: id => { if (id === 42) cleared = true; },
   };
   vm.runInNewContext(SRC, ctx);
+  assert.strictEqual(sent.find(([m]) => m.type === 'recorder')[0].redact, true);
   const s = 0x10000, ring = s + 0x1000, sbuf = s + 0x2000, ic = s + 0x8000;
   u64(s + 0x298, ring); u64(s + 0x2a0, ring + 64); u64(s + 0x280, sbuf); u64(ic + 0xc288, s);
   const h = hooks[at.send_locked + SIGS.send_locked.hook];
@@ -431,8 +432,10 @@ delete globalThis.SAME_BAD;
   // Non-finish message must re-arm recv() without stopping.
   recvCb({type: 'ping'});
   assert.strictEqual(cleared, false);
+  assert.strictEqual(detached, false);
   recvCb({type: 'finish'});
   assert.strictEqual(cleared, true);
+  assert.strictEqual(detached, true);
   // Hooks after finish must not emit any more records.
   MEM.set(B('0005 99'), ring); u64(s + 0x268, 0); u64(s + 0x278, 3);
   hooks[at.recv_commit + SIGS.recv_commit.hook].call({context: {rbx: new P(s)}});
