@@ -146,8 +146,13 @@ function Marker {
     try { Add-Content "$p.markers.txt" -Encoding utf8 (@{ marker = $n; time = $time; label = '' } | ConvertTo-Json -Compress) }
     catch { Say "Marker $n not saved ($($_.Exception.Message)); recording goes on." Red; return '' }
     if ($obs) { Py (Join-Path $here 'obs_sync.py') $p marker "marker $n" | ForEach-Object { Say "  $_" } }
-    $cmd = ''   # keys pressed during the OBS call would end up in the label: S, N or C is run after it, the rest dropped
-    while ([Console]::KeyAvailable) { $k = [Console]::ReadKey($true); if ('S', 'N', 'C' -contains "$($k.Key)") { $cmd = "$($k.Key)" } }
+    # keys pressed during the OBS call would end up in the label: S (also Ctrl+C) wins, else the last N or C runs after it
+    $cmd = ''
+    while ([Console]::KeyAvailable) {
+        $k = [Console]::ReadKey($true)
+        if ($k.Key -eq 'C' -and ($k.Modifiers -band [ConsoleModifiers]::Control)) { $cmd = 'S' }
+        elseif ($cmd -ne 'S' -and 'S', 'N', 'C' -contains "$($k.Key)") { $cmd = "$($k.Key)" }
+    }
     if ($cmd) { Say "Marker $n saved; $cmd was pressed meanwhile, running it now." Green; return $cmd }
     # "$(...)": Read-Host gives $null when the input is closed
     $label = "$(Read-Host "Marker $n at $time. Short label (Enter = none; S, N or C alone = no label, run that key)")".Trim()

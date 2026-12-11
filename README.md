@@ -220,8 +220,9 @@ time; saved at the key press, the label you type after it as a second line) gets
 (part, `seq`, `t`) and its video time. Labels are scrubbed and
 checked like the other text files: don't type names into them. A marker's time is when the launcher reads the M key:
 within about 0.3 s of the press, or when a running C check or N ends if you press M during one. S, N or C pressed
-while the marker is saved, or typed alone as its label, runs right after it. The session text lists the first 200
-zones and markers (all are in the `.summary.json`); a sample capture (`--samples K`) can miss zones.
+while the marker is saved, or typed alone as its label, runs right after it (S or Ctrl+C wins over N and C). The session
+text lists the first 200 zones and markers (all are in the `.summary.json`); in a sampled part (`--samples K`) the
+zones cover the kept records only.
 
 ## Other limits
 

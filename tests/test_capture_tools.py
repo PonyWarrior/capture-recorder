@@ -823,7 +823,7 @@ class Summary(unittest.TestCase):
         def at(ms):
             return f"2026-12-09T10:00:{ms // 1000:02d}.{ms % 1000:03d}Z"
 
-        # a reused connection id (recorder: a stream reused, tests/test-record-all.js): two zones on conn 2;
+        # two area messages on one connection: two zones on conn 2;
         # seq 6 has an earlier t than seq 5 (t is not ordered across connections)
         recs = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 2, "C2S", b"\x00\x0f", kept=True),
                 rec(2, 2, "S2C", area(7, 0x88ce, 0)), rec(3, 2, "S2C", b"\x12\x34"),
@@ -849,7 +849,7 @@ class Summary(unittest.TestCase):
                               for x in sm["zones"]], [(2, "0x88ce", 2, 3, 2, None), (2, "0x02e1", 5, 5, 1, None)])
             self.assertEqual([(m["marker"], m["label"], m["t"], m["seq"]) for m in sm["markers"]],
                              [(1, "boss", 4, 4), (2, "5", None, None)])
-            self.assertEqual(sm["zones"][0]["markers"], [])   # marker 1 (t 4) is after zone 1's last record (t 3)
+            self.assertEqual(sm["zones"][1]["markers"], [])   # marker 1 (t 4) is before zone 2 starts (t 5)
             json.loads(Path(f"{base}.summary.json").read_text(encoding="utf-8"),
                        parse_constant=lambda c: self.fail(f"{c} in summary.json"))
             # the latest record at or before a marker is chosen by t, not by file order
@@ -861,6 +861,22 @@ class Summary(unittest.TestCase):
             sm, text = capture_summary.write(Path(f"{base}.jsonl"))
             self.assertEqual(len(sm["markers"]), 202); self.assertIn("  ... 2 more (all in the .summary.json)\n", text)
             self.assertIn("marker 200 ", text); self.assertNotIn("marker 201 ", text)
+            # a label line before its timed line; a time near year 9999 with a valid OBS start; a record without t
+            Path(f"{base}.markers.txt").write_text(
+                json.dumps({"marker": 1, "label": "x"}) + "\n" + json.dumps({"marker": 1, "time": at(3)}) + "\n"
+                + json.dumps({"marker": 2, "time": "9999-12-31T23:59:59.9999Z"}) + "\n"
+                + json.dumps({"marker": 3, "time": at(2), "label": "\u7bb1"}) + "\n", encoding="utf-8")
+            Path(f"{base}.obs.txt").write_text(json.dumps({"obs": "start", "record_start": at(0)}) + "\n", encoding="utf-8")
+            write_jsonl(Path(f"{base}.jsonl"), recs + [{k: v for k, v in rec(7, 2, "S2C", b"\x12\x34").items() if k != "t"}])
+            sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual([(m["marker"], m["label"], m["t"], m["seq"]) for m in sm["markers"]][0], (1, "x", 3, 6))
+            self.assertGreater(sm["markers"][1]["t"], 10 ** 14); self.assertEqual(sm["markers"][1]["seq"], 5)
+            self.assertIsNone(sm["markers"][1]["video"])
+            # the session text on a console without the label's character (record.ps1 reads it piped)
+            env = dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0")
+            res = subprocess.run([sys.executable, str(SCRIPTS / "capture_summary.py"), f"{base}.jsonl"], env=env,
+                                 capture_output=True)
+            self.assertNotIn(b"Traceback", res.stderr); self.assertIn(b"\\u7bb1", res.stdout)
 
 
 class Scripts(unittest.TestCase):

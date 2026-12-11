@@ -7,8 +7,8 @@ written as %USERPROFILE%), every hook's address and its first 16 bytes as the li
 exe file's bytes at the same address (proof the right code was hooked), capture_sigs.py's result, per part the
 message counts per direction and per (connection kind, id), the zone changes (S2C 0x0027) with their wall-clock
 time, the zone index (one entry per zone visit: area hash, level, part and seq range, times, video time, markers),
-the markers (record.ps1's M key, <base>.markers.txt) with their part, seq and video time, the OBS times (obs_sync.py), the scrub result and check_capture.py's result per part. Made from the scrubbed
-files only, then scrubbed of this PC's home folder and user name; once written, check_capture.py checks it with
+the markers (record.ps1's M key, <base>.markers.txt) with their part, seq and video time, the OBS times
+(obs_sync.py), the scrub result and check_capture.py's result per part. Made from the scrubbed files only, then scrubbed of this PC's home folder and user name; once written, check_capture.py checks it with
 part 1 (a LEAK there makes the session's check LEAK, `summary_check` lists it).
 Prints the session text and exits with check_capture.py's worst code (1 LEAK, 4 NOLIST, 3 UNVERIFIED, 2 WAIT, 0 OK).
 """
@@ -48,9 +48,9 @@ def at(t0, ms):
     """t0 (ISO UTC) + ms, ISO UTC with milliseconds."""
     try:
         base = datetime.datetime.fromisoformat(t0.replace("Z", "+00:00"))
-    except (AttributeError, ValueError):
+        return (base + datetime.timedelta(milliseconds=ms)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    except (AttributeError, ValueError, OverflowError):   # OverflowError: a time near year 1 or 9999
         return None
-    return (base + datetime.timedelta(milliseconds=ms)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def ms_since(t0, iso):
@@ -58,7 +58,7 @@ def ms_since(t0, iso):
     try:
         a, b = (datetime.datetime.fromisoformat(x.replace("Z", "+00:00")) for x in (t0, iso))
         return round((b - a).total_seconds() * 1000)
-    except (AttributeError, TypeError, ValueError):   # TypeError: one of them has no offset
+    except (AttributeError, TypeError, ValueError, OverflowError):   # TypeError: one of them has no offset
         return None
 
 
@@ -86,8 +86,8 @@ def video_time(obs, ms, t0):
 def markers(base, t0):
     """record.ps1's M key: <base>.markers.txt, one JSON line each ({"marker": n, "time": ISO UTC, "label": ...}),
     written at the key press; a label typed after it comes as a later line {"marker": n, "label": ...} (no time).
-    A number written twice with a time keeps its first line."""
-    out, by_n = [], {}
+    A number written twice with a time keeps its first line; a label line counts once its number has a time line."""
+    out, by_n, labels = [], {}, {}
     try:
         text = Path(base + ".markers.txt").read_text(encoding="utf-8-sig", errors="replace")   # PowerShell 5 BOM
     except FileNotFoundError:
@@ -101,13 +101,17 @@ def markers(base, t0):
             continue
         label = m.get("label")
         label = label if isinstance(label, str) else "" if label is None else str(label)
+        if "time" not in m:   # a label line, applied after the loop
+            labels[m["marker"]] = label
+            continue
         if m["marker"] in by_n:
-            if "time" not in m:
-                by_n[m["marker"]]["label"] = label
             continue
         by_n[m["marker"]] = {"marker": m["marker"], "label": label, "time": m.get("time"),
                              "t": ms_since(t0, m.get("time")), "part": None, "seq": None}
         out.append(by_n[m["marker"]])
+    for n, label in labels.items():
+        if n in by_n:
+            by_n[n]["label"] = label
     return out
 
 
@@ -190,13 +194,16 @@ def summarize(first, exe=None, scrub=None):
             by_id[r["dir"]][f"{kind} {mid}"] += 1
             if r["dir"] == "S2C" and mid == "0x0027" and kind == "instance":
                 zones.append({"part": i + 1, "seq": r["seq"], "t": r["t"], "time": at(t0, r["t"])})
-            # each instance S2C 0x001d starts a zone, also on a connection id the recorder reused
+            if type(r.get("t")) is not int:   # a damaged record: counted above, no zone or marker bookkeeping
+                continue
+            # each instance S2C 0x001d starts a zone, also a second one on the same connection
             if kind == "instance" and r["dir"] == "S2C" and mid == "0x001d":
                 v = cur[r["conn"]] = visits[(r["conn"], r["seq"])] = {
                     "conn": r["conn"], **(area(bytes.fromhex(r["hex"])) or {}), "part": i + 1,
                     "first_seq": r["seq"], "t_start": r["t"], "messages": 0}
-            elif r["dir"] == "C2S" and mid == "0x000f":   # a new instance opener: no zone until its 0x001d
-                v = cur.pop(r["conn"], None) and None
+            elif kind == "instance" and r["dir"] == "C2S" and mid == "0x000f":   # an opener: no zone until its 0x001d
+                cur.pop(r["conn"], None)
+                v = None
             else:
                 v = cur.get(r["conn"])
             if v is not None:
@@ -241,7 +248,6 @@ def summarize(first, exe=None, scrub=None):
     return summary
 
 
-
 LIST_MAX = 200   # the session text lists this many zones and markers; the .summary.json has them all
 
 
@@ -273,7 +279,7 @@ def session_text(sm):
                  + ("\n  ... (all in the .summary.json)" if len(zones) > 10 else ""))
     sampled = any("sampled_out" in p for p in sm["parts"])
     lines.append(f"zones: {len(sm.get('zones', []))}  (area hash = WorldAreas.HASH16; level 0 = the area's own level)"
-                 + ("; a sampled part can miss zones" if sampled else ""))
+                 + ("; in a sampled part they cover the kept records only" if sampled else ""))
     for z in sm.get("zones", [])[:LIST_MAX]:
         lines.append(f"  zone {z['zone']:3} area {z.get('area_hash')} level {z.get('level')} conn {z['conn']}  "
                      f"part {z['part']}" + (f"-{z['last_part']}" if z["last_part"] != z["part"] else "")
@@ -320,6 +326,8 @@ def main():
     ap.add_argument("--exe", help="the client exe that was recorded")
     ap.add_argument("--scrub", type=int, help="scrub_capture.py's exit code, to record")
     args = ap.parse_args()
+    if hasattr(sys.stdout, "reconfigure"):   # a typed label the console code page lacks must not crash the print
+        sys.stdout.reconfigure(errors="backslashreplace")
     sm, text = write(args.capture, args.exe, args.scrub)
     print(text, end="")
     return check_capture.status([(sm["check"], "")])
