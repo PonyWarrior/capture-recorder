@@ -836,6 +836,26 @@ class ClientVersion(unittest.TestCase):
                              "scrubbed"} <= set(e), e)
             self.assertIn("0x0017", e["scrubbed"]["login S2C"])
 
+    def test_cli_exit_codes(self):   # record.ps1 tells the user the cause by these codes
+        def run(*argv):
+            err = io.StringIO()
+            with unittest.mock.patch.object(sys, "argv", ["client_version.py", *map(str, argv)]), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                return client_version.main(), err.getvalue()
+        self.use(self.entry)
+        self.assertEqual(run(self.exe)[0], 0)
+        self.use(self.entry | {"sha256": "ab" * 32})
+        self.assertEqual(run(self.exe)[0], 1)
+        self.assertEqual(run(Path(self.dir.name) / "missing.exe")[0], 2)
+        f = Path(self.dir.name) / "verified-versions.json"
+        for text in (None, "{", '{"verified": [{}]}', '{"verified": {}}', '{"about": "x"}'):
+            f.unlink(missing_ok=True)
+            if text is not None:
+                f.write_text(text, encoding="utf-8")
+            code, err = run(self.exe)
+            self.assertEqual(code, 4, text)
+            self.assertIn("verified-versions.json", err, text)
+
     def test_verified_passes(self):
         build = client_version.check(self.exe, [self.entry])
         self.assertEqual(build["game_version"], "3.30.0e")
@@ -1023,7 +1043,12 @@ class ClientVersion(unittest.TestCase):
                   "UNVERIFIED client build not verified (newer than every verified build)"),
                  (VERIFIED_CLIENT | {"sha256": "ef" * 32, "link_time": None}, 3,
                   "UNVERIFIED client build not verified (no link time, so it can't be compared"),
-                 ({"exe": "PathOfExileSteam.exe"}, 3, "UNVERIFIED client build not verified (invalid build info)")]
+                 ({"exe": "PathOfExileSteam.exe"}, 3, "UNVERIFIED client build not verified (invalid build info)"),
+                 # a past link time doesn't make a build without a SHA-256 valid
+                 (VERIFIED_CLIENT | {"sha256": None, "link_time": "0x6af26d5e"}, 3,
+                  "UNVERIFIED client build not verified (invalid build info)"),
+                 (VERIFIED_CLIENT | {"sha256": "", "link_time": "0x6af26d5e"}, 3,
+                  "UNVERIFIED client build not verified (invalid build info)")]
         for client, code, line in cases:
             write_jsonl(f, p1, client)
             run = subprocess.run([sys.executable, str(Path(check_capture.__file__)), str(f)], capture_output=True, text=True)
@@ -1041,6 +1066,12 @@ class ClientVersion(unittest.TestCase):
             with self.assertRaises(client_version.NotVerified) as cm:
                 client_version.verify(VERIFIED_CLIENT | {"sha256": "ab" * 32, "link_time": bad_lt}, [e])
             self.assertIn("(no link time, so it can't be compared with the verified builds)", str(cm.exception))
+            self.assertNotIn("newer than every", str(cm.exception))
+        # nothing to compare with: no verified build, or none with a link time
+        for entries in ([], [e | {"link_time": None}]):
+            with self.assertRaises(client_version.NotVerified) as cm:
+                client_version.verify(VERIFIED_CLIENT | {"sha256": "ab" * 32, "link_time": "0x10"}, entries)
+            self.assertIn("(no verified build has a link time to compare with)", str(cm.exception))
             self.assertNotIn("newer than every", str(cm.exception))
         # identify() turns PE TimeDateStamp == 0 into link_time=None and always closes the PE handle
         closed = []

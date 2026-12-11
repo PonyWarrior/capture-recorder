@@ -171,10 +171,11 @@ def client(build):
     for it). No header: a capture from before the version check, so a past build."""
     if build is None:
         return "OK", "no client build in the capture header (recorded before the version check: a past build)"
+    entries = client_version.load()
     try:
-        e = client_version.verify(build)
+        e = client_version.verify(build, entries)
     except client_version.NotVerified:
-        return "UNVERIFIED", (f"client build not verified ({client_version.why(build)}): "
+        return "UNVERIFIED", (f"client build not verified ({client_version.why(build, entries)}): "
                               f"{client_version.describe(build)}; {client_version.HINT}")
     if e["game_version"] is None:
         return "OK", (f"client build not newer than verified {e['not_newer_than']} "

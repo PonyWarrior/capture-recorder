@@ -1,8 +1,11 @@
 """Is this client build one the recorder was verified on? (verified-versions.json; README.md, "Verified client versions")
 
-    python client_version.py "<path>\\PathOfExileSteam.exe"     # prints the build; exit 1 if it is not verified
+    python client_version.py "<path>\\PathOfExileSteam.exe"     # prints the build if it is verified
     python client_version.py "<install folder>"                # the same, for the game exe in that folder
     python client_version.py --find [<exe or folder>] [--running <exe path>]...   # which exe to record (pick())
+
+Exit codes (record.ps1 relies on them): 0 verified (or, with --find, the exe was found), 1 not verified,
+2 the exe or install can't be found or read, 4 verified-versions.json can't be read or is malformed.
 
 Which install: the exe or install folder the user gives, else the game process running now, else the only install
 found (Steam libraryfolders.vdf + appmanifest, standalone). Several and no way to tell: exit 2, the user picks.
@@ -95,12 +98,23 @@ def link(b):
     return val if 0 < val <= 0xFFFFFFFF else None
 
 
-def why(build):
-    """Why verify() refused a build that isn't listed: only a build with a link time can be compared."""
-    if not isinstance(build, dict) or not isinstance(build.get("sha256"), str) or not build["sha256"]:
+def valid(build):
+    return isinstance(build, dict) and isinstance(build.get("sha256"), str) and bool(build["sha256"])
+
+
+def newest(entries):
+    return max((e for e in entries if link(e) is not None), key=link, default=None)
+
+
+def why(build, entries=None):
+    """Why verify() refused a build that isn't listed: only a build with a SHA-256 and a link time can be compared,
+    and only with a verified build that has a link time."""
+    if not valid(build):
         return "invalid build info"
     if link(build) is None:
         return "no link time, so it can't be compared with the verified builds"
+    if entries is not None and newest(entries) is None:
+        return "no verified build has a link time to compare with"
     return "newer than every verified build"
 
 
@@ -110,15 +124,15 @@ def verify(build, entries=None):
     that entry's game version}: current and past builds count as verified, only newer ones need a check. Else
     NotVerified saying what was found and what is verified."""
     entries = load() if entries is None else entries
-    sha = build.get("sha256") if isinstance(build, dict) else None
-    if isinstance(sha, str) and sha:
+    top = newest(entries)
+    if valid(build):   # no SHA-256: invalid, even with a past link time
         for e in entries:
-            if e["sha256"].lower() == sha.lower() and e.get("file_version") == build.get("file_version"):
+            if e["sha256"].lower() == build["sha256"].lower() and e.get("file_version") == build.get("file_version"):
                 return e
-    newest = max((e for e in entries if link(e) is not None), key=link, default=None)
-    if newest and link(build) is not None and link(build) <= link(newest):
-        return {"game_version": None, "not_newer_than": newest["game_version"]}
-    lines = [f"client build not verified for recording ({why(build)}): {describe(build)}", "verified builds:"]
+        if top and link(build) is not None and link(build) <= link(top):
+            return {"game_version": None, "not_newer_than": top["game_version"]}
+    lines = [f"client build not verified for recording ({why(build, entries)}): {describe(build)}",
+             "verified builds:"]
     lines += [f"  {e['game_version']}: {describe(e)} (verified {e['verified']})" for e in entries] or ["  none"]
     lines.append(HINT[0].upper() + HINT[1:] + ".")
     raise NotVerified("\n".join(lines))
@@ -223,12 +237,21 @@ def main():
         print(exe)
         return 0
     try:
-        print(json.dumps(check(exe) | {"path": exe}, indent=1))
+        entries = load()
+        keys = ("game_version", "sha256", "verified")
+        if not isinstance(entries, list) or not all(isinstance(e, dict) and all(isinstance(e.get(k), str) and e[k]
+                                                                                for k in keys) for e in entries):
+            raise ValueError(f"every entry of \"verified\" needs {', '.join(keys)}")
+    except (OSError, ValueError, KeyError, TypeError) as exc:   # the recorder's own file, not the exe
+        print(f"{VERIFIED.name}: {exc}", file=sys.stderr)
+        return 4
+    try:
+        print(json.dumps(check(exe, entries) | {"path": exe}, indent=1))
     except NotVerified as exc:
         print(json.dumps(identify(exe) | {"path": exe}, indent=1))   # the fields a new entry needs (README)
         print(exc, file=sys.stderr)
         return 1
-    except OSError as exc:
+    except Exception as exc:   # the exe couldn't be read (OSError, a broken PE): fails closed
         print(f"{exe}: {exc}", file=sys.stderr)
         return 2
     return 0

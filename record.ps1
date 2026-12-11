@@ -54,8 +54,9 @@ $ver = @(Py (Join-Path $here 'client_version.py') $exe)
 $verCode = $LASTEXITCODE
 if ($verCode -ne 0) {
     $ver | ForEach-Object { Say "      $_" Yellow }
-    # client_version.py: 1 not verified, anything else the exe couldn't be read
+    # client_version.py exit codes (its docstring): 1 not verified, 4 verified-versions.json unreadable, else the exe
     if ($verCode -eq 1) { Quit 'This client build is not verified: the recorder only records verified builds (see above).' }
+    if ($verCode -eq 4) { Quit "The recorder's verified-versions.json couldn't be read (see above): get a fresh copy of the recorder." }
     Quit "The game exe couldn't be read, so its build can't be checked (see above)."
 }
 $sigs = @(Py (Join-Path $here 'capture_sigs.py') $exe)
