@@ -839,6 +839,8 @@ class Summary(unittest.TestCase):
                 json.dumps({"marker": 1, "time": at(4), "label": ""}) + "\n"
                 + json.dumps({"marker": 2, "time": "2026-12-09T10:00:00.002", "label": 5}) + "\n"
                 + '{"marker": NaN, "time": "2026-12-09T10:00:00.001Z"}\n{"marker": "x"}\n{"marker": true}\n{"marker": [1]}\n'
+                + '{"marker": ' + "9" * 5000 + '}\n' + "[" * 100000 + "\n"   # too long for int(), too deep: skipped
+                + json.dumps({"marker": 1, "time": at(1), "label": "again"}) + "\n"   # a number twice: the first stays
                 + json.dumps({"marker": 1, "label": "boss"}) + "\n", encoding="utf-8")
             Path(f"{base}.obs.txt").write_text(json.dumps({"obs": "start", "record_start": "2026-12-09T09:59:58"}) + "\n",
                                                encoding="utf-8")
@@ -854,6 +856,11 @@ class Summary(unittest.TestCase):
             Path(f"{base}.markers.txt").write_text(json.dumps({"marker": 1, "time": at(3)}) + "\n", encoding="utf-8")
             sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
             self.assertEqual((sm["markers"][0]["seq"], sm["markers"][0]["part"]), (6, 1))
+            Path(f"{base}.markers.txt").write_text("".join(json.dumps({"marker": n, "time": at(3)}) + "\n" for n in range(1, 203)),
+                                                   encoding="utf-8")   # long lists are capped in the session text
+            sm, text = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual(len(sm["markers"]), 202); self.assertIn("  ... 2 more (all in the .summary.json)\n", text)
+            self.assertIn("marker 200 ", text); self.assertNotIn("marker 201 ", text)
 
 
 class Scripts(unittest.TestCase):

@@ -40,7 +40,7 @@ troubleshooting, and [validating a new game version](docs/new-game-version.md).
    (`capture_sigs.py`), and asks for a full or a sample capture.
 3. Start the game when told; the recorder attaches as it starts, so the login is recorded too.
 4. Play. In the launcher window: **M** = marker (a numbered mark at that moment, within about 0.3 s, e.g. right before you open a box;
-   asks an optional label; an OBS chapter marker <n>), **N** = next item (ends the current part, asks an optional label,
+   asks an optional label; an OBS chapter `marker <n>`), **N** = next item (ends the current part, asks an optional label,
    goes on recording), **C** = check the current part, **S** = stop cleanly. **Stop with S before closing the game.**
 5. At S it scrubs all parts again, decodes them and checks every part (OK / WAIT / LEAK / UNVERIFIED), then writes a session
    summary. Files go to `logs\capture-<time>*` next to the scripts. A LEAK offers to delete the capture.
@@ -219,7 +219,9 @@ count, wall-clock and video time, and the markers made in it. Each marker (`capt
 time; saved at the key press, the label you type after it as a second line) gets the latest record at or before it
 (part, `seq`, `t`) and its video time. Labels are scrubbed and
 checked like the other text files: don't type names into them. A marker's time is when the launcher reads the M key:
-within about 0.3 s of the press, or when a running C check or N ends if you press M during one.
+within about 0.3 s of the press, or when a running C check or N ends if you press M during one. S, N or C pressed
+while the marker is saved, or typed alone as its label, runs right after it. The session text lists the first 200
+zones and markers (all are in the `.summary.json`); a sample capture (`--samples K`) can miss zones.
 
 ## Other limits
 

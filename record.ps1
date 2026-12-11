@@ -137,16 +137,27 @@ function Check($file = $cur) {
 # The marker is saved first, so closing the window at the label prompt keeps it; the label comes as a second line.
 # capture_summary.py places each in its part, record and zone.
 $markerN = 0
+# Returns a key (S, N, C) pressed while it ran, or typed alone as the label, for the loop to run next; else ''.
 function Marker {
     $script:markerN++
     $n = $script:markerN
-    $time = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
-    Add-Content "$p.markers.txt" -Encoding utf8 (@{ marker = $n; time = $time; label = '' } | ConvertTo-Json -Compress)
+    # invariant culture: some cultures (fi-FI) write the time with dots, which no reader parses
+    $time = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss.fffZ', [Globalization.CultureInfo]::InvariantCulture)
+    try { Add-Content "$p.markers.txt" -Encoding utf8 (@{ marker = $n; time = $time; label = '' } | ConvertTo-Json -Compress) }
+    catch { Say "Marker $n not saved ($($_.Exception.Message)); recording goes on." Red; return '' }
     if ($obs) { Py (Join-Path $here 'obs_sync.py') $p marker "marker $n" | ForEach-Object { Say "  $_" } }
+    $cmd = ''   # keys pressed during the OBS call would end up in the label: S, N or C is run after it, the rest dropped
+    while ([Console]::KeyAvailable) { $k = [Console]::ReadKey($true); if ('S', 'N', 'C' -contains "$($k.Key)") { $cmd = "$($k.Key)" } }
+    if ($cmd) { Say "Marker $n saved; $cmd was pressed meanwhile, running it now." Green; return $cmd }
     # "$(...)": Read-Host gives $null when the input is closed
-    $label = "$(Read-Host "Marker $n at $time. Short label (Enter = none; S and N wait until Enter)")".Trim()
-    if ($label) { Add-Content "$p.markers.txt" -Encoding utf8 (@{ marker = $n; label = $label } | ConvertTo-Json -Compress) }
+    $label = "$(Read-Host "Marker $n at $time. Short label (Enter = none; S, N or C alone = no label, run that key)")".Trim()
+    if ('S', 'N', 'C' -contains $label) { return $label.ToUpper() }
+    if ($label) {
+        try { Add-Content "$p.markers.txt" -Encoding utf8 (@{ marker = $n; label = $label } | ConvertTo-Json -Compress) }
+        catch { Say "Label not saved ($($_.Exception.Message)); marker $n is." Red }
+    }
     Say "Marker $script:markerN saved. Recording part $part ... (M = marker, N = next item, C = check, S = stop)" Green
+    return ''
 }
 
 function Banner {
@@ -212,12 +223,13 @@ try {
         if ([Console]::KeyAvailable) {
             $k = [Console]::ReadKey($true)
             $ctrlC = $k.Key -eq 'C' -and $k.Modifiers -band [ConsoleModifiers]::Control
-            if ($k.Key -eq 'S' -or $ctrlC) { $userStop = $true; break }
-            if ($k.Key -eq 'C') { Check | Out-Null; Say ''; Say "Recording part $part ... (M = marker, N = next item, C = check, S = stop)" }
-            if ($k.Key -eq 'M') {
-                if ($state -ne 'recording') { Say 'Not recording yet: start the game first.' Yellow } else { Marker }
+            $key = "$($k.Key)"
+            if ($key -eq 'M') {
+                if ($state -ne 'recording') { Say 'Not recording yet: start the game first.' Yellow } else { $key = Marker }
             }
-            if ($k.Key -eq 'N') {
+            if ($key -eq 'S' -or $ctrlC) { $userStop = $true; break }
+            if ($key -eq 'C') { Check | Out-Null; Say ''; Say "Recording part $part ... (M = marker, N = next item, C = check, S = stop)" }
+            if ($key -eq 'N') {
                 if ($state -ne 'recording') { Say 'Not recording yet: start the game first.' Yellow } else { NextPart }
             }
         }

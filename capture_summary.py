@@ -85,7 +85,8 @@ def video_time(obs, ms, t0):
 
 def markers(base, t0):
     """record.ps1's M key: <base>.markers.txt, one JSON line each ({"marker": n, "time": ISO UTC, "label": ...}),
-    written at the key press; a label typed after it comes as a later line {"marker": n, "label": ...} (no time)."""
+    written at the key press; a label typed after it comes as a later line {"marker": n, "label": ...} (no time).
+    A number written twice with a time keeps its first line."""
     out, by_n = [], {}
     try:
         text = Path(base + ".markers.txt").read_text(encoding="utf-8-sig", errors="replace")   # PowerShell 5 BOM
@@ -94,14 +95,15 @@ def markers(base, t0):
     for line in text.splitlines():
         try:
             m = json.loads(line)
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):   # damaged line, a number too long for int(), nesting too deep
             continue
         if not isinstance(m, dict) or type(m.get("marker")) is not int:   # not bool, NaN or a list
             continue
         label = m.get("label")
         label = label if isinstance(label, str) else "" if label is None else str(label)
-        if "time" not in m and m["marker"] in by_n:
-            by_n[m["marker"]]["label"] = label
+        if m["marker"] in by_n:
+            if "time" not in m:
+                by_n[m["marker"]]["label"] = label
             continue
         by_n[m["marker"]] = {"marker": m["marker"], "label": label, "time": m.get("time"),
                              "t": ms_since(t0, m.get("time")), "part": None, "seq": None}
@@ -239,6 +241,14 @@ def summarize(first, exe=None, scrub=None):
     return summary
 
 
+
+LIST_MAX = 200   # the session text lists this many zones and markers; the .summary.json has them all
+
+
+def more(items):
+    return [f"  ... {len(items) - LIST_MAX} more (all in the .summary.json)"] if len(items) > LIST_MAX else []
+
+
 def session_text(sm):
     r, c = sm["recorder"], sm.get("client") or {}
     lines = [f"{sm['capture']}  ({sm['mode']})",
@@ -261,18 +271,22 @@ def session_text(sm):
     zones = sm["zone_changes"]
     lines.append(f"zone changes: {len(zones)}" + "".join(f"\n  part {z['part']} seq {z['seq']} at {z['time']}" for z in zones[:10])
                  + ("\n  ... (all in the .summary.json)" if len(zones) > 10 else ""))
-    lines.append(f"zones: {len(sm.get('zones', []))}  (area hash = WorldAreas.HASH16; level 0 = the area's own level)")
-    for z in sm.get("zones", []):
+    sampled = any("sampled_out" in p for p in sm["parts"])
+    lines.append(f"zones: {len(sm.get('zones', []))}  (area hash = WorldAreas.HASH16; level 0 = the area's own level)"
+                 + ("; a sampled part can miss zones" if sampled else ""))
+    for z in sm.get("zones", [])[:LIST_MAX]:
         lines.append(f"  zone {z['zone']:3} area {z.get('area_hash')} level {z.get('level')} conn {z['conn']}  "
                      f"part {z['part']}" + (f"-{z['last_part']}" if z["last_part"] != z["part"] else "")
                      + f" seq {z['first_seq']}-{z['last_seq']}  t {z['t_start'] / 1000:.3f}-"
                      f"{z['t_end'] / 1000:.3f} s  {z['messages']} messages  at {z['time']}"
                      + (f"  video {z['video']}" if z.get("video") else "")
                      + (f"  markers {', '.join(map(str, z['markers']))}" if z["markers"] else ""))
-    for m in sm.get("markers", []):
+    lines += more(sm.get("zones", []))
+    for m in sm.get("markers", [])[:LIST_MAX]:
         lines.append(f"marker {m['marker']} {m['label']!r}: at {m['time']}"
                      + (f", t {m['t'] / 1000:.3f} s, part {m['part']} seq {m['seq']}" if m.get("seq") is not None else "")
                      + (f", video {m['video']}" if m.get("video") else ""))
+    lines += more(sm.get("markers", []))
     lines.append(f"scrub: {sm['scrub']}   check: {sm['check']}")
     lines += [f"  LEAK  {t}" for t in sm.get("summary_check", [])]
     return "\n".join(lines) + "\n"
