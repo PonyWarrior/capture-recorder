@@ -10,7 +10,9 @@
 <session>: capture-YYYYMMDD-HHMMSS, YYYYMMDD-HHMMSS, or a path to its first .jsonl. t is seconds since the recorder's
 t0 (as capture_decode.py); zones are numbered as the session summary's zone index; "video" is the OBS recording time
 (from the session's .summary.json). A zone's part is the part number in the file name (the summary counts the parts
-found, so the two differ after a missing part, or a part file capq skips: part 0 or 1, the same number twice). The whole session is held in memory (about the size of its files).
+found, so the two differ after a missing part, or a part file capq skips: part 0 or 1, the same number twice).
+A part file's name must match the session's exactly; only the .jsonl may differ in case, where the file system
+ignores case. The whole session is held in memory (about the size of its files).
 
 Paths (options, else capq.local.json next to this file, paths in it relative to this folder, else the defaults):
   --logs DIR        the recorder's logs folder (default ../logs)
@@ -22,7 +24,7 @@ Paths (options, else capq.local.json next to this file, paths in it relative to 
   capq.local.json uses the same names with underscores, e.g. {"logs": "../logs", "client_db": "../data/client.db"}.
 Message meanings: messages-3.30.json (shared, hand-kept; add what you learn). Byte decoders: decoders.py.
 """
-import collections, contextlib, datetime, glob, json, marshal, math, os, pathlib, re, sqlite3, struct, sys, time, zipfile, zlib
+import collections, contextlib, datetime, errno, glob, json, marshal, math, os, pathlib, re, sqlite3, struct, sys, time, zipfile, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL = os.path.join(HERE, "capq.local.json")   # optional per-machine defaults (git-ignored)
@@ -224,11 +226,14 @@ class Session:
         base = os.path.join(self.logs, self.name)
         ext = next((e for e in (ext, '.jsonl') if os.path.exists(base + e)), ext)   # a part's case may differ
         if not os.path.exists(base + ext): raise SystemExit(f"no {base}{ext}")
-        # as scrub_capture.session_parts, but the name's case as the file system matches it (Windows, macOS: CAP.jsonl
-        # finds cap-part2.jsonl, and any case of .jsonl there)
+        # as scrub_capture.session_parts: the name and -part exactly, the suffix in any case only where the file
+        # system ignores case (Windows, macOS); there a name typed in another case (CAP.jsonl) becomes the file's own
         swapped = os.path.join(self.logs, os.path.basename(base + ext).swapcase())
         ci = os.path.exists(swapped) and os.path.samefile(swapped, base + ext)
-        rx = re.compile(re.escape(self.name + '-part') + r'([0-9]+)' + re.escape(ext), re.ASCII | (re.I if ci else 0))   # suffix as session_parts' glob
+        if ci:
+            own = next((f for f in os.listdir(self.logs) if f.lower() == os.path.basename(base + ext).lower()), None)
+            if own: self.name, ext = own[:-6], own[-6:]; base = os.path.join(self.logs, self.name)
+        rx = re.compile(re.escape(self.name + '-part') + r'([0-9]+)' + (f'(?i:{re.escape(ext)})' if ci else re.escape(ext)), re.ASCII)
         more = {}
         for f in sorted(os.listdir(self.logs), key=lambda f: (len(f), f)):   # -part3 before -part03
             if not (m := rx.fullmatch(f)): continue
@@ -426,18 +431,18 @@ def main(argv):
     elif cmd == 'ents':
         flt = args[0] if args else ''; N = names(); live, done, last = {}, [], {}
         for part, seq, t, s2c, cn, mid, b, nz in sel:
-            last[cn] = t
+            last[cn] = max(last.get(cn, t), t)   # t is not ordered
             if not nz and ((s2c and mid == 0x001d) or (not s2c and mid == 0x000f)):   # as zones()   # the zone ends: so does what is still in it
                 for k in [k for k in live if k[0] == cn]:
                     v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], max(v[0], t), v[2], v[3], 'zone end']))
             if s2c and mid == 0x02cb and len(b) >= 16:
                 eid, typ = create(b)
                 if (v := live.get((cn, eid))) is not None:   # id reused: the earlier object is gone by now
-                    done.append(((cn, eid), v if v[1] is not None else [v[0], t, v[2], v[3], 'replaced']))
+                    done.append(((cn, eid), v if v[1] is not None else [v[0], max(v[0], t), v[2], v[3], 'replaced']))
                 live[(cn, eid)] = [t, None, N.get(typ, f'?{typ:08x}'), seq, False]
             elif s2c and mid == 0x02cd and len(b) >= 6:
                 k = (cn, decoders.oid(b))
-                if k in live and live[k][1] is None: live[k][1] = t
+                if k in live and live[k][1] is None: live[k][1] = max(live[k][0], t)
         end = e.get('end', e['last'] if any(x['first'] > e['last'] for x in Z) else None) if zone is not None else None
         for k in list(live):   # what is left when its zone ends (or the game moved on to a later zone) ends with it
             z = end if zone is not None else last[k[0]] if any(x['first'] > last[k[0]] for x in Z) else None
@@ -474,6 +479,8 @@ def main(argv):
 
 if __name__ == '__main__':
     try:
-        sys.exit(main(sys.argv[1:]))
-    except BrokenPipeError:   # the reader stopped early (| more, | head): no traceback
+        rc = main(sys.argv[1:]); sys.stdout.flush()   # the last buffer's closed pipe shows here, not at exit
+    except OSError as e:   # the reader stopped early (| more, | head); Windows reports a closed pipe as EINVAL
+        if not isinstance(e, BrokenPipeError) and e.errno != errno.EINVAL: raise
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno()); sys.exit(1)
+    sys.exit(rc)

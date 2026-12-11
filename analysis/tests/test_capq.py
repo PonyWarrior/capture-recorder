@@ -2,7 +2,7 @@
 
     python -I tests/test_capq.py
 """
-import contextlib, io, json, os, sqlite3, struct, sys, tempfile, unittest, unittest.mock, zipfile
+import contextlib, io, json, os, sqlite3, struct, subprocess, sys, tempfile, unittest, unittest.mock, zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import capq, decoders  # noqa: E402
@@ -436,16 +436,49 @@ class Session(unittest.TestCase):
                     (5, 9100, S, area_msg(5, 0x1234, 0), None),
                     (6, 9000, S, area_msg(6, 0x5678, 81), None), (6, 9500, S, create_msg(0x10, 1, 0, 0), None),
                     (6, 9200, S, msg(0x02c7, b''), None),   # t goes back
-                    (7, 9600, S, area_msg(7, 0x1234, 81), None)], 7):
+                    (6, 9600, S, create_msg(0x11, 1, 0, 0), None), (6, 9300, S, msg(0x02cd, struct.pack('>I', 0x11)), None),   # removed "before"
+                    (6, 9700, S, create_msg(0x12, 1, 0, 0), None), (6, 9400, S, create_msg(0x12, 1, 0, 0), None),   # replaced "before"
+                    (7, 9900, S, area_msg(7, 0x1234, 81), None)], 7):
                 f.write(json.dumps({"seq": seq, "t": t, "dir": d_, "conn": cn, "len": len(b), "hex": b.hex(),
                                     **({"framed": fr} if fr else {})}) + "\n")
         with contextlib.redirect_stderr(io.StringIO()):
             out = self.run_cli("zones")
             self.assertNotIn("conn   5", out)
             z6 = next(x for x in out.splitlines() if "conn   6" in x)
-            self.assertIn("-    9.500", z6)   # the largest t, not the last record's
+            self.assertIn("-    9.700", z6)   # the largest t, not the last record's (9.400)
             ent = self.run_cli("ents", "--conn", "6")
-        self.assertIn("(  0.000 s) zone end", ent)   # never a negative lifetime
+            zn = out.splitlines()[1:].index(z6) + 1
+            ent_z = self.run_cli("ents", "--zone", str(zn))
+        self.assertNotIn("(-", ent)   # never a negative lifetime
+        for x in ("0x000011 ", "0x000012 "):
+            self.assertIn("(  0.000 s)", next(y for y in ent.splitlines() if x in y and "alive" not in y and "zone end" not in y))
+        end = [next(y for y in e.splitlines() if "0x000010 " in y).split("->")[1] for e in (ent, ent_z)]
+        self.assertEqual(end[0], end[1]); self.assertIn("9.700", end[0])   # left alive: the same end with or without --zone
+
+    def test_part_name_case(self):   # only the suffix's case is free, as scrub_capture.session_parts
+        logs = self.args[1]
+        if not os.path.exists(os.path.join(logs, "CAPTURE-20000101-000000.JSONL")):
+            self.skipTest("the file system keeps case apart: the names differ anyway")
+        s = "capture-20000101-000001"
+        for cn, f in enumerate((s + ".jsonl", s.upper() + "-part2.jsonl", s + "-PART3.jsonl", s + "-part4.JSONL"), 1):
+            b = area_msg(cn, 0x1234, 1)
+            with open(os.path.join(logs, f), "w", encoding="utf-8") as h:
+                h.write(json.dumps({"seq": cn, "t": cn * 1000, "dir": "S2C", "conn": cn, "len": len(b), "hex": b.hex()}) + "\n")
+        out = capq_out(lambda: capq.main([os.path.join(logs, s.upper() + ".jsonl"), "zones", *self.args]))   # a name typed in another case: the file's own
+        self.assertIn(s + ": 2 part(s)", out)
+        up = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        sys.path[:0] = [up, os.path.join(up, "capture-recorder")]
+        import capture_summary
+        with contextlib.redirect_stdout(io.StringIO()):
+            sm = capture_summary.summarize(os.path.join(logs, s + ".jsonl"))
+        self.assertEqual([z["conn"] for z in sm["zones"]], [int(x.split()[2]) for x in out.splitlines()[1:]])
+
+    def test_closed_pipe(self):   # the reader stops early (| more): no traceback, on Windows too (EINVAL there)
+        p = subprocess.Popen([sys.executable, "-I", capq.__file__, "20000101-000000", "zones", *self.args],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        p.stdout.close()
+        err = p.stderr.read().decode("utf-8", "replace"); p.wait(); p.stderr.close()
+        self.assertNotIn("Traceback", err); self.assertNotIn("Exception ignored", err)
 
     def test_names_damaged_sources(self):
         c = sqlite3.connect(self.dbp)   # a table that can't be read (say, a virtual table's module is missing), then T
