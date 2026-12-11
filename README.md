@@ -41,18 +41,19 @@ troubleshooting, and [validating a new game version](docs/new-game-version.md).
 3. Start the game when told; the recorder attaches as it starts, so the login is recorded too.
 4. Play. In the launcher window: **N** = next item (ends the current part, asks an optional label, goes on recording),
    **C** = check the current part, **S** = stop cleanly. **Stop with S before closing the game.**
-5. At S it scrubs all parts again, decodes them and checks every part (OK / WAIT / LEAK / UNVERIFIED), then writes a session
-   summary. Files go to `logs\capture-<time>*` next to the scripts. A LEAK offers to delete the capture.
+5. At S it scrubs all parts again, decodes them and checks every part (OK / WAIT / LEAK / UNVERIFIED / NOLIST), then writes
+   a session summary. Files go to `logs\capture-<time>*` next to the scripts. A LEAK offers to delete the capture.
 
 Manual use:
 
 ```
 python client_version.py "<path>\PathOfExileSteam.exe"              # offline: is this build verified? (exit 1 if not)
+                                                                     # exit 4: verified-versions.json can't be read
 python client_version.py --find                                      # which install would be recorded (exit 2: pick one)
 python capture_sigs.py "<path>\PathOfExileSteam.exe"                 # offline: do the hooks match this build?
 python frida\run.py PathOfExileSteam.exe --follow --records logs\cap.jsonl --log logs\cap.log frida\record-all.js
 python scrub_capture.py logs\cap.jsonl                               # blank names again with everything learned
-python check_capture.py logs\cap.jsonl                               # OK / WAIT / LEAK / UNVERIFIED per check
+python check_capture.py logs\cap.jsonl                               # OK / WAIT / LEAK / UNVERIFIED / NOLIST per check
 python capture_decode.py logs\cap.jsonl                              # logs\cap.timeline.txt + logs\cap.summary.txt
 python capture_summary.py logs\cap.jsonl --exe "<path>\PathOfExileSteam.exe"
 ```
@@ -139,8 +140,11 @@ A layout that doesn't parse has its payload zeroed (fail-closed). The text files
 your home folder and Windows user name replaced. `check_capture.py` re-runs the scrubber as a dry run: anything it would
 still change, a chat record without `scrubbed`, or a learned name in a text file is a **LEAK**. A capture whose header
 names a build newer than every build in `verified-versions.json` and not listed, a build without a link time, or
-build info that can't be read is **UNVERIFIED** (exit code 3; a
-LEAK still wins with 1). A capture without a header is from before the version check, so from a past build: OK.
+build info that can't be read is **UNVERIFIED** (exit code 3). If the recorder's own `verified-versions.json` can't be
+read (missing, damaged, wrong fields), the build check is **NOLIST** (exit code 4; the leak checks still run): get a
+fresh copy of the recorder. A LEAK wins with 1, then NOLIST, then UNVERIFIED. A capture without a header is from before
+the version check, so from a past build: OK. `client_version.py` and `frida\run.py` stop with exit code 4 too when that
+file can't be read: nothing is recorded.
 
 **Limits — check before sharing:**
 - Names are learned only from the messages above. A name that arrives only elsewhere (party, trade or duel invites,
