@@ -12,8 +12,8 @@ late then reach earlier records too); record.ps1 runs this script again before t
 check_capture.py runs it as a dry run (LEAK when it would change anything).
 
 What goes, each byte replaced in its own encoding ('X' per character, so every length prefix and count stays valid):
-- by message (ids verified on the official client 2026-12-09, see README.md, "Scrubbing"): login S>C 0x0015 character
-  names; instance C>S 0x0015 chat text; S>C 0x0017 chat sender, text, guild tag; S>C 0x00ad known players (account,
+- by message (ids verified on the official client 2026-12-09/10, see README.md, "Scrubbing"): login S>C 0x0015/0x0017
+  character names; instance C>S 0x0015 chat text; S>C 0x0017 chat sender, text, guild tag; S>C 0x00ad known players (account,
   status, character); S>C 0x00cf friends/ignored (account, note); S>C 0x0150 guild (name, member accounts); C>S 0x02dd
   client hardware report (zeroed whole: GPU, monitor, CPU names and raw memory); any other instance C>S message that
   starts with a text (whisper targets, invites, friend adds: ids not seen yet); player names in S>C 0x02cb entities.
@@ -103,7 +103,17 @@ def _w(b, o):
     return f
 
 
-def char_list(b):       # login S>C 0x0015 : u8 n, n x (wstr name, wstr league, 14 bytes), u8, u8, blob
+# login S>C character list: 0x0015 on 3.29 / emulated servers, 0x0017 on 3.30+ (shifted +2 with 0x0014 -> 0x0016).
+# Min 7 bytes (id, u8 n, u8 last, u8 slots, u16 blob length), excluding 3.29 0x0017 disconnect reason (4 bytes)
+# and 3.30 0x0015 create-character result (5 bytes).
+CHAR_LIST_IDS = (0x0015, 0x0017)
+
+
+def is_char_list(mid, nbytes):
+    return mid in CHAR_LIST_IDS and nbytes >= 7
+
+
+def char_list(b):       # login S>C 0x0015/0x0017: u8 n, n x (wstr name, wstr league, 14 bytes), u8, u8, blob
     out, o = [], 3
     for _ in range(b[2] if len(b) > 2 else 0):
         name = _w(b, o)
@@ -158,6 +168,7 @@ def guild(b):           # instance S>C 0x0150: wstr name, 12 bytes, u16 n, n x (
 
 
 LAYOUTS = {("login", "S2C", 0x0015): ("character list", char_list),
+           ("login", "S2C", 0x0017): ("character list", char_list),
            ("instance", "C2S", 0x0015): ("chat", chat_in),
            ("instance", "S2C", 0x0017): ("chat", chat_line),
            ("instance", "S2C", 0x00AD): ("known players", known_player),
@@ -224,7 +235,7 @@ class Scrubber:
         key = (self._kind(rec, b), rec["dir"], int.from_bytes(b[:2], "big"))
         if key in ZEROED:
             return ZEROED[key], [], 2
-        if key in LAYOUTS:
+        if key in LAYOUTS and (LAYOUTS[key][1] is not char_list or is_char_list(key[2], len(b))):
             rule, fn = LAYOUTS[key]
             try:
                 fields = fn(b)

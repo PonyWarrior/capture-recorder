@@ -38,7 +38,8 @@ def pii(recs, kind, texts=None, context=(), names=()):
         out.append(("LEAK", f"chat: {len(bad)} records not scrubbed"))
     # a character list that kept its names, said by name (the dry run above also flags it, as a scrub rule)
     chars = [r for r in recs if kind.get(r["conn"]) == "login" and r["dir"] == "S2C" and "kept" not in r
-             and r["hex"][:4] == "0015" and int(r["hex"][4:6] or "0", 16) > 0]
+             and len(r["hex"]) >= 4 and scrub_capture.is_char_list(int(r["hex"][:4], 16), len(r["hex"]) // 2)
+             and int(r["hex"][4:6] or "0", 16) > 0]
     bad = [r for r in chars if "scrubbed" not in r]
     if bad:
         out.append(("LEAK", f"character list: {len(bad)} records not scrubbed"))
