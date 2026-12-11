@@ -77,13 +77,35 @@ def problems(data):
     if any(b <= a for a, b in zip(links, links[1:])):
         out.append("entries must be sorted by link_time, oldest first, newest last, each newer than the one before: "
                    + ", ".join(f"{e['game_version']} {e['link_time']}" for e in entries))
+    # the newest link_time is how far the version gate accepts unlisted builds: a typo there opens it to every future
+    # build, so a link_time must be real (non-zero) and not after the day the build was verified
+    today = datetime.datetime.now(datetime.timezone.utc).date()
+    for e, t in zip(entries, links):
+        day = datetime.date.fromisoformat(e["verified"])
+        end = datetime.datetime.combine(day + datetime.timedelta(days=1), datetime.time(), datetime.timezone.utc)
+        if t == 0:
+            out.append(f"{e['game_version']}: link_time 0x00000000 is no link time")
+        elif t >= end.timestamp():
+            out.append(f"{e['game_version']}: link_time {e['link_time']} is after its verified date {e['verified']} "
+                       "(a build can't be verified before it was built)")
+        if day > today + datetime.timedelta(days=1):
+            out.append(f"{e['game_version']}: verified date {e['verified']} is in the future")
     return out
+
+
+def no_dupes(pairs):
+    """json object_pairs_hook: a repeated key is refused (json keeps the last one, a reviewer reads the first)."""
+    keys = [k for k, _ in pairs]
+    dupes = sorted({k for k in keys if keys.count(k) > 1})
+    if dupes:
+        raise ValueError(f"duplicate key {', '.join(dupes)}")
+    return dict(pairs)
 
 
 def main():
     path = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "verified-versions.json"
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=no_dupes)
     except (OSError, ValueError) as exc:
         print(f"{path.name}: {exc}")
         return 1

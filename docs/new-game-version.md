@@ -138,7 +138,8 @@ new test session from step 3.
 
 ## 5. Write the entry
 
-Append one object at the **end** of `verified` (entries are sorted by `link_time`, oldest first):
+Add one object to `verified` in `link_time` order, oldest first (normally at the **end**: a new build is the newest).
+Two builds can't share a link time:
 
 ```json
 {
@@ -204,8 +205,10 @@ friend name, or a path on your machine.
 
 ## How a reviewer verifies it
 
-1. **CI** (`verified-versions` workflow) is green: the file is well-formed and sorted, and the new entry is newer than
-   the one before it.
+1. **CI** (`verified-versions` workflow) is green: the file is well-formed (no repeated keys), sorted, each entry is
+   newer than the one before it, and no `link_time` is zero or after its `verified` date. CI can't tell a wrong link
+   time from a right one before that date: step 2 is the real check. It matters most for the newest entry, whose
+   link time decides which unlisted builds count as past builds.
 2. **The build matches the release.** With the same build installed, on the PR's branch:
    `python client_version.py "<path>\PathOfExileSteam.exe"` exits 0 and prints the same `sha256`, `size` and
    `link_time` as the entry, and `game_version` matches the patch notes. Steam updates in place, so the reviewer needs

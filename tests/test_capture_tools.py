@@ -1102,6 +1102,7 @@ class ClientVersion(unittest.TestCase):
         with self.assertRaises(SystemExit):
             run.gate(str(d / "does-not-exist.exe"))
 
+
 class Consent(unittest.TestCase):
     """The risk warning: asked on the first run, only yes goes on and is kept, then never asked again."""
 
@@ -1184,10 +1185,13 @@ class Consent(unittest.TestCase):
 
 
 class VerifiedVersions(unittest.TestCase):   # tests/check_verified_versions.py, which CI runs
-    def setUp(self):
+    @classmethod
+    def setUpClass(cls):
         sys.path.insert(0, str(SCRIPTS / "tests"))
         import check_verified_versions
-        self.cvv = check_verified_versions
+        cls.cvv = check_verified_versions
+
+    def setUp(self):
         self.data = json.loads((SCRIPTS / "verified-versions.json").read_text(encoding="utf-8"))
 
     def test_repo_file_ok(self):
@@ -1222,6 +1226,51 @@ class VerifiedVersions(unittest.TestCase):   # tests/check_verified_versions.py,
     def test_same_build_twice_refused(self):
         self.data["verified"].append(self.newer(sha256=self.data["verified"][-1]["sha256"]))
         self.assertIn("listed twice", " ".join(self.cvv.problems(self.data)))
+
+    def test_equal_link_time_refused(self):   # strictly newer: two builds can't share the gate's horizon
+        self.data["verified"].append(self.newer(link_time=self.data["verified"][-1]["link_time"]))
+        self.assertIn("sorted by link_time", " ".join(self.cvv.problems(self.data)))
+
+    def test_link_time_after_verified_refused(self):
+        # a typo in the newest link_time would accept every future build: it can't be after the verified day
+        for lt in ("0xffffffff", "0x7b0cc6a3"):
+            data = copy.deepcopy(self.data)
+            data["verified"].append(self.newer(link_time=lt, verified="2026-12-11"))
+            self.assertIn(f"link_time {lt} is after its verified date 2026-12-11", " ".join(self.cvv.problems(data)))
+        data = copy.deepcopy(self.data)
+        data["verified"] = [self.newer(link_time="0x00000000")]
+        self.assertRegex(" ".join(self.cvv.problems(data)), "no link time|non-zero")
+        data = copy.deepcopy(self.data)
+        data["verified"].append(self.newer(verified="2999-01-01"))
+        self.assertIn("verified date 2999-01-01 is in the future", " ".join(self.cvv.problems(data)))
+
+    def test_malformed_refused(self):
+        entry = self.data["verified"][-1]
+        for data, says in (([], "top level"), ({"about": "x", "verified": {}}, "top level"),
+                           ({"about": "x", "verified": []}, "no verified builds"),
+                           ({"about": "x", "verified": ["x"]}, "not an object"),
+                           ({"about": "x", "verified": [entry | {"size": True}]}, "size"),
+                           ({"about": "x", "verified": [entry | {"size": 0}]}, "size"),
+                           ({"about": "x", "verified": [entry | {"file_version": "3.30"}]}, "file_version"),
+                           ({"about": "x", "verified": [entry | {"scrubbed": {"login S2C": ["0X0017"]}}]},
+                            "4 lowercase hex")):
+            self.assertIn(says, " ".join(self.cvv.problems(data)), data)
+
+    def test_unreadable_file_refused(self):   # exit 1 with the reason, never a traceback
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d)
+        text = (SCRIPTS / "verified-versions.json").read_text(encoding="utf-8")
+        files = {"missing.json": None, "latin.json": b"{\"about\": \"\xe9\"}", "garbled.json": b"{\"about\": ",
+                 "dupe.json": text.replace('"link_time":', '"link_time": "0x00000001",\n   "link_time":', 1).encode()}
+        for name, says in (("missing.json", "missing.json"), ("latin.json", "utf-8"), ("garbled.json", "Expecting"),
+                           ("dupe.json", "duplicate key link_time")):
+            if files[name] is not None:
+                (d / name).write_bytes(files[name])
+            run = subprocess.run([sys.executable, str(SCRIPTS / "tests" / "check_verified_versions.py"), str(d / name)],
+                                 capture_output=True, text=True)
+            self.assertEqual(run.returncode, 1, name)
+            self.assertIn(says, run.stdout, name)
+            self.assertNotIn("Traceback", run.stderr, name)
 
 
 class Recorder(unittest.TestCase):
