@@ -102,6 +102,7 @@ def names():
     if table is not None: return table
     rx = re.compile(r"Metadata/[A-Za-z0-9_/.\-]+"); paths, table, ok = set(), {}, True
     with db() as c:
+        if CFG['client_db'] and not c: ok = False   # set but did not open (locked, share down)
         if c:
             try: _db_paths(c, rx, paths)
             except sqlite3.Error as e:   # connect is lazy: a non-database file only fails here

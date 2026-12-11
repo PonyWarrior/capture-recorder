@@ -149,6 +149,11 @@ class Session(unittest.TestCase):
             self.run_cli("win", "0", "10")
         self.assertIn("no names from --game-files", err.getvalue())
         self.assertFalse(os.path.exists(os.path.join(self.cache, "names.bin")))   # a failed build is not cached
+        self.args = self.args[:4] + ["--client-db", self.tmp.name]   # exists, but connect fails (a folder)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIn(f"?{capq.H(MONSTER + '@5'):08x}", self.run_cli("ents"))
+        self.assertIn("--client-db", err.getvalue())   # "unusable" on Windows; elsewhere it may fail at the first query
+        self.assertFalse(os.path.exists(os.path.join(self.cache, "names.bin")))
 
     def test_bad_input(self):
         logs = self.args[1]
