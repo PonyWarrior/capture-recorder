@@ -53,15 +53,20 @@ def identify(exe):
             h.update(chunk)
     out = {"exe": p.name, "size": st.st_size, "file_version": None, "link_time": None, "sha256": h.hexdigest()}
     import pefile   # here: check_capture.py imports this module, and only needs verify()
+    pe = None
     try:
         pe = pefile.PE(str(p), fast_load=True)
-        out["link_time"] = f"0x{pe.FILE_HEADER.TimeDateStamp:08x}"
+        ts = pe.FILE_HEADER.TimeDateStamp
+        out["link_time"] = f"0x{ts:08x}" if ts else None
         pe.parse_data_directories([pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
         for fi in getattr(pe, "VS_FIXEDFILEINFO", None) or []:
             out["file_version"] = (f"{fi.FileVersionMS >> 16}.{fi.FileVersionMS & 0xFFFF}."
                                    f"{fi.FileVersionLS >> 16}.{fi.FileVersionLS & 0xFFFF}")
     except pefile.PEFormatError:   # not a PE file: it can't match an entry anyway
         pass
+    finally:
+        if pe is not None:
+            pe.close()
     _seen[key] = out
     return dict(out)
 
@@ -71,15 +76,23 @@ def load(path=None):
 
 
 def describe(b):
-    return (f"{b['exe']}, file version {b.get('file_version') or 'none'}, link time {b.get('link_time') or 'none'}, "
-            f"SHA-256 {b['sha256']}")
+    if not isinstance(b, dict):
+        return f"invalid client header ({type(b).__name__})"
+    return (f"{b.get('exe') or 'unknown'}, file version {b.get('file_version') or 'none'}, "
+            f"link time {b.get('link_time') or 'none'}, SHA-256 {b.get('sha256') or 'none'}")
 
 
 def link(b):
-    try:
-        return int(b.get("link_time"), 16)
-    except (TypeError, ValueError):
+    if not isinstance(b, dict):
         return None
+    raw = b.get("link_time")
+    if not isinstance(raw, str):
+        return None
+    try:
+        val = int(raw, 16)
+    except ValueError:
+        return None
+    return val if 0 < val <= 0xFFFFFFFF else None
 
 
 def verify(build, entries=None):
@@ -88,9 +101,11 @@ def verify(build, entries=None):
     that entry's game version}: current and past builds count as verified, only newer ones need a check. Else
     NotVerified saying what was found and what is verified."""
     entries = load() if entries is None else entries
-    for e in entries:
-        if e["sha256"].lower() == build["sha256"].lower() and e.get("file_version") == build.get("file_version"):
-            return e
+    sha = build.get("sha256") if isinstance(build, dict) else None
+    if isinstance(sha, str) and sha:
+        for e in entries:
+            if e["sha256"].lower() == sha.lower() and e.get("file_version") == build.get("file_version"):
+                return e
     newest = max((e for e in entries if link(e) is not None), key=link, default=None)
     if newest and link(build) is not None and link(build) <= link(newest):
         return {"game_version": None, "not_newer_than": newest["game_version"]}
@@ -117,7 +132,7 @@ def game_exe(path):
         if len(found) != 1:
             raise NoInstall(f"{p}: {'more than one' if found else 'no'} game exe ({', '.join(GAME_EXES)}) in this "
                             "folder: give the exe itself")
-        return str(found[0])
+        return os.path.abspath(found[0])
     if not p.is_file():
         raise NoInstall(f"{p}: no such exe or install folder")
     return str(p)
@@ -135,7 +150,7 @@ def steam_libraries():
     vdf = Path(steam) / "steamapps" / "libraryfolders.vdf"
     if vdf.is_file():
         libs += [m.replace("\\\\", "\\") for m in
-                 re.findall(r'"path"\s+"([^"]+)"', vdf.read_text(encoding="utf-8", errors="replace"))]
+                 re.findall(r'"path"\s+"([^"]+)"', vdf.read_text(encoding="utf-8", errors="replace"), re.I)]
     return libs
 
 
@@ -146,7 +161,7 @@ def installs(libraries=None, standalone=None):
     for lib in steam_libraries() if libraries is None else libraries:
         acf = Path(lib) / "steamapps" / f"appmanifest_{STEAM_APP}.acf"
         if acf.is_file():
-            m = re.search(r'"installdir"\s+"([^"]+)"', acf.read_text(encoding="utf-8", errors="replace"))
+            m = re.search(r'"installdir"\s+"([^"]+)"', acf.read_text(encoding="utf-8", errors="replace"), re.I)
             found.append(Path(lib) / "steamapps" / "common" / (m.group(1) if m else "Path of Exile") / GAME_EXES[0])
     if standalone is None:
         standalone = [Path(d) / "Grinding Gear Games" / "Path of Exile"
@@ -205,6 +220,9 @@ def main():
         print(json.dumps(identify(exe) | {"path": exe}, indent=1))   # the fields a new entry needs (README)
         print(exc, file=sys.stderr)
         return 1
+    except OSError as exc:
+        print(f"{exe}: {exc}", file=sys.stderr)
+        return 2
     return 0
 
 
