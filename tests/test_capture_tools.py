@@ -808,16 +808,26 @@ class Summary(unittest.TestCase):
             self.assertEqual([x["zone"] for x in m][:2], [1, 2])   # time "x": not shown
             self.assertIn("part 2 seq 8, zone 2, video", text); self.assertIn("marker 4 '': at None\n", text)
             # a name learned from the records in a label: the check says LEAK, the scrub blanks it; the same name as
-            # \\u escapes in a line not in record.ps1's shape: the check sees it, the scrub removes it
+            # \\u escapes in a line not in record.ps1's shape: the check sees it, the scrub removes it; also nested
+            # past the parser's limit or with a 5000-digit number; other numbers are kept as written; arrays are no marker
+            deep = '{"a": ' * 1000 + '"\\u004dark_Name"' + '}' * 1000
+            odd = (deep + "\n" + '{"a": ' * 100000 + '"\\u004dark_Name"' + '}' * 100000 + "\n"
+                   + '{"n": ' + "9" * 5000 + ', "note": "\\u004dark_Name"}\n{"x": 1e400, "n": "\\u004dark_Name"}\n[1]\n[[1]]\n[["marker", 1]]\n')
             for text in ('{"marker": 2, "note": "\\u004dark_Name"}\n', '{"marker": 3, "label": "Mark_Name", "label": "x"}\n',
                          json.dumps({"marker": 1, "time": at(4), "label": "Mark_Name"}) + "\n"
-                         + '{"marker": 2, "note": "\\u004dark_Name"}\n{"marker": 3, "label": "\\u004dark_Name", "label": "x"}\n'):
+                         + '{"marker": 2, "note": "\\u004dark_Name"}\n{"marker": 3, "label": "\\u004dark_Name", "label": "x"}\n'
+                         + odd):
                 Path(f"{base}.markers.txt").write_text(text, encoding="utf-8")
                 self.assertTrue(any(s == "LEAK" and ".markers.txt" in t
                                     for s, t in check_capture.check_path(Path(f"{base}.jsonl"))), text)
             scrub_capture.scrub_files([Path(f"{base}.jsonl"), Path(f"{base}-part2.jsonl")])
             lines = Path(f"{base}.markers.txt").read_text(encoding="utf-8").splitlines()
-            self.assertNotIn("Mark_Name", repr([json.loads(x, object_pairs_hook=list) for x in lines]))   # duplicate keys too
+            self.assertNotIn("Mark_Name", repr([json.loads(x, object_pairs_hook=list, parse_int=str) for x in lines if x and x[0] == "{" and len(x) < 9000]))   # duplicate keys too
+            self.assertFalse([x for x in lines if "Mark_Name" in scrub_capture.UNESCAPE.sub(lambda m: chr(int(m[1], 16)), x)])
+            self.assertIn('{"x": 1e400, "n": "XXXXXXXXX"}', lines)   # the number kept: strict JSON still
+            self.assertEqual(lines[-3:], ["[1]", "[[1]]", '[["marker", 1]]'])
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual([m["marker"] for m in capture_summary.write(Path(f"{base}.jsonl"))[0]["markers"]], [1])
             self.assertFalse([x for x in check_capture.check_path(Path(f"{base}.jsonl")) if x[0] == "LEAK"])
 
 

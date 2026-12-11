@@ -392,10 +392,10 @@ def marker_obj(line, first=False):
     None: any other line (duplicate keys, nested values, other keys) is scrubbed and checked as raw text."""
     raw = line.lstrip("\ufeff") if first else line
     try:
-        pairs = json.loads(raw, object_pairs_hook=lambda p: p)
+        pairs = json.loads(raw, object_pairs_hook=Pairs)
     except (ValueError, RecursionError):   # not JSON, a number too long for int(), nesting too deep
         return None
-    if not isinstance(pairs, list) or len({k for k, _ in pairs}) != len(pairs):
+    if not isinstance(pairs, Pairs) or len({k for k, _ in pairs}) != len(pairs):   # an object, each key once
         return None
     m = dict(pairs)
     if "marker" not in m or not set(m) <= {"marker", "time", "label"} or not all(type(v) in (int, str) for v in m.values()):
@@ -407,39 +407,50 @@ class Pairs(list):
     """A JSON object as its (key, value) pairs: a duplicate key keeps every value."""
 
 
+class Num(str):
+    """A JSON number (or NaN/Infinity) as its own text: kept exactly, any length."""
+
+
+UNESCAPE = re.compile(r"\\u([0-9a-fA-F]{4})")
+
+
 def json_value(line):
-    """The line parsed with objects as Pairs, or None if it is not JSON."""
+    """The line parsed with objects as Pairs and numbers as Num, or None if it is not JSON (or too deep to parse)."""
     try:
-        return json.loads(line.lstrip("\ufeff"), object_pairs_hook=Pairs)
+        return json.loads(line.lstrip("\ufeff"), object_pairs_hook=Pairs, parse_int=Num, parse_float=Num,
+                          parse_constant=Num)
     except (ValueError, RecursionError):
         return None
 
 
 def json_strings(line):
     """Every string (keys too, every value of a duplicate key) of a line that is JSON but not record.ps1's shape,
-    decoded: a name written as \\u escapes is only seen this way. [] if the line is not JSON."""
-    out = []
-
-    def walk(v):
+    decoded: a name written as \\u escapes is only seen this way. A line that does not parse gives its \\u escapes
+    decoded as text (if it has any)."""
+    v = json_value(line)
+    if v is None:   # not JSON, or nested past the parser's limit
+        return [UNESCAPE.sub(lambda m: chr(int(m[1], 16)), line)] if "\\u" in line else []
+    out, todo = [], [v]
+    while todo:   # a stack, not recursion: any depth the parser took
+        v = todo.pop()
+        if isinstance(v, Num):
+            continue
         if isinstance(v, str):
             out.append(v)
         elif isinstance(v, Pairs):
             for k, x in v:
                 out.append(k)
-                walk(x)
+                todo.append(x)
         elif isinstance(v, list):
-            for x in v:
-                walk(x)
-    try:
-        walk(json_value(line))
-    except RecursionError:   # parsed, but too deep to walk
-        return [line]
+            todo.extend(v)
     return out
 
 
 def scrub_json(v, names):
     """v (from json_value) as JSON text, learned names and local paths scrubbed in every string (keys too), duplicate
     keys kept."""
+    if isinstance(v, Num):
+        return str.__str__(v)   # the number as written (1e400 stays 1e400)
     if isinstance(v, str):
         return json.dumps(scrub_local(scrub_text(v, names)))
     if isinstance(v, Pairs):
@@ -475,9 +486,10 @@ def scrub_markers(text, names):
             text_line = scrub_local(scrub_text(line, names))
             if any(scrub_local(scrub_text(s, names)) != s for s in json_strings(line)):   # a name in \u escapes
                 eol = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
-                try:
-                    text_line = scrub_json(json_value(line), names) + eol
-                except RecursionError:   # too deep to rebuild: blank the line
+                v = json_value(line)
+                try:   # a line that does not parse, or is too deep to rebuild: blanked
+                    text_line = (scrub_json(v, names) if v is not None else "") + eol
+                except RecursionError:
                     text_line = eol
             out.append(text_line)
             continue
