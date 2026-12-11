@@ -1240,7 +1240,6 @@ class VerifiedVersions(unittest.TestCase):   # tests/check_verified_versions.py,
         data = copy.deepcopy(self.data)
         data["verified"] = [self.newer(link_time="0x00000000")]
         self.assertRegex(" ".join(self.cvv.problems(data)), "no link time|non-zero")
-        data = copy.deepcopy(self.data)
         for day in ("2999-01-01", "9999-12-31"):   # the last day of all: no overflow
             data = copy.deepcopy(self.data)
             data["verified"].append(self.newer(verified=day))
