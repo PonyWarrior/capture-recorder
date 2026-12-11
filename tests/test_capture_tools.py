@@ -752,7 +752,7 @@ class Scripts(unittest.TestCase):
         import py_compile
         with tempfile.TemporaryDirectory() as d:
             for f in ("frida/run.py", "capture_sigs.py", "scrub_capture.py", "check_capture.py", "obs_sync.py",
-                      "capture_summary.py", "client_version.py", "consent.py"):
+                      "capture_summary.py", "client_version.py", "consent.py", "tests/check_verified_versions.py"):
                 py_compile.compile(str(SCRIPTS / f), doraise=True, cfile=str(Path(d) / "x.pyc"))
 
     def test_run_refuses_recorder_without_records(self):
@@ -1100,6 +1100,47 @@ class Consent(unittest.TestCase):
             self.skipTest("this README has no WARNING block")
         text = " ".join(block).replace("**", "").replace("[Frida](https://frida.re)", "Frida")
         self.assertEqual(" ".join(text.split()), consent.WARNING)
+
+
+class VerifiedVersions(unittest.TestCase):   # tests/check_verified_versions.py, which CI runs
+    def setUp(self):
+        sys.path.insert(0, str(SCRIPTS / "tests"))
+        import check_verified_versions
+        self.cvv = check_verified_versions
+        self.data = json.loads((SCRIPTS / "verified-versions.json").read_text(encoding="utf-8"))
+
+    def test_repo_file_ok(self):
+        self.assertEqual(self.cvv.problems(self.data), [])
+
+    def newer(self, **changes):
+        e = copy.deepcopy(self.data["verified"][-1])
+        e.update(sha256="ab" * 32, link_time=f"0x{int(e['link_time'], 16) + 1:08x}", game_version="9.9.9")
+        e.update(changes)
+        return e
+
+    def test_newer_entry_appended_ok(self):
+        self.data["verified"].append(self.newer())
+        self.assertEqual(self.cvv.problems(self.data), [])
+
+    def test_unsorted_refused(self):
+        self.data["verified"].insert(0, self.newer())
+        self.assertIn("sorted by link_time", " ".join(self.cvv.problems(self.data)))
+
+    def test_bad_fields_refused(self):
+        for changes, says in (({"sha256": "AB" * 32}, "sha256"), ({"link_time": "6b0cc6a4"}, "link_time"),
+                              ({"verified": "11/12/2026"}, "verified"), ({"exe": "Game.exe"}, "exe"),
+                              ({"scrubbed": {"login S2C": ["0x17"]}}, "4 lowercase hex"),
+                              ({"redacted": {"chat": "all"}}, "redacted")):
+            data = copy.deepcopy(self.data)
+            data["verified"].append(self.newer(**changes))
+            self.assertIn(says, " ".join(self.cvv.problems(data)), changes)
+        data = copy.deepcopy(self.data)
+        del data["verified"][0]["verified"]
+        self.assertIn("missing ['verified']", " ".join(self.cvv.problems(data)))
+
+    def test_same_build_twice_refused(self):
+        self.data["verified"].append(self.newer(sha256=self.data["verified"][-1]["sha256"]))
+        self.assertIn("listed twice", " ".join(self.cvv.problems(self.data)))
 
 
 class Recorder(unittest.TestCase):

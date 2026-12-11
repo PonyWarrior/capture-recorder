@@ -1,0 +1,30 @@
+name: verified-versions
+
+on:
+  pull_request:
+    paths:
+      - verified-versions.json
+      - client_version.py
+      - tests/check_verified_versions.py
+      - .github/workflows/verified-versions.yml
+  push:
+    branches: [main]
+    paths:
+      - verified-versions.json
+      - client_version.py
+      - tests/check_verified_versions.py
+      - .github/workflows/verified-versions.yml
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: verified-versions.json is well-formed and sorted
+        run: python tests/check_verified_versions.py

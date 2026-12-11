@@ -1,0 +1,99 @@
+"""Is verified-versions.json well-formed and sorted? (CI runs this; docs/new-game-version.md says what an entry is.)
+
+    python tests/check_verified_versions.py [path]
+
+Prints each problem and exits 1, else prints "verified-versions.json OK" and exits 0. Standard library only.
+"""
+import datetime
+import json
+import re
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+import client_version  # noqa: E402
+
+KEYS = {"game_version", "exe", "file_version", "size", "link_time", "sha256", "verified", "redacted", "scrubbed"}
+CONNS = {"login C2S", "login S2C", "instance C2S", "instance S2C"}
+ID = re.compile(r"0x[0-9a-f]{4}")
+
+
+def problems(data):
+    if not isinstance(data, dict) or not isinstance(data.get("about"), str) or not isinstance(data.get("verified"), list):
+        return ['top level must be {"about": "...", "verified": [...]}']
+    if not data["verified"]:
+        return ["no verified builds"]
+    out = []
+    for i, e in enumerate(data["verified"]):
+        at = f"entry {i} ({e.get('game_version', '?') if isinstance(e, dict) else '?'})"
+        if not isinstance(e, dict):
+            out.append(f"{at}: not an object")
+            continue
+        if set(e) != KEYS:
+            out.append(f"{at}: keys must be exactly {sorted(KEYS)}; missing {sorted(KEYS - set(e))}, "
+                       f"unknown {sorted(set(e) - KEYS)}")
+            continue
+        if not isinstance(e["game_version"], str) or not e["game_version"].strip():
+            out.append(f"{at}: game_version must be a non-empty string")
+        if e["exe"] not in client_version.GAME_EXES:
+            out.append(f"{at}: exe must be one of {client_version.GAME_EXES}")
+        if e["file_version"] is not None and not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", str(e["file_version"])):
+            out.append(f"{at}: file_version must be null or a.b.c.d")
+        if type(e["size"]) is not int or e["size"] <= 0:
+            out.append(f"{at}: size must be a positive integer")
+        if not re.fullmatch(r"0x[0-9a-f]{8}", str(e["link_time"])):
+            out.append(f"{at}: link_time must be 0x and 8 lowercase hex digits")
+        if not re.fullmatch(r"[0-9a-f]{64}", str(e["sha256"])):
+            out.append(f"{at}: sha256 must be 64 lowercase hex digits")
+        try:
+            datetime.date.fromisoformat(str(e["verified"]))
+            ok = re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(e["verified"]))
+        except ValueError:
+            ok = False
+        if not ok:
+            out.append(f"{at}: verified must be a date, YYYY-MM-DD")
+        for field in ("redacted", "scrubbed"):
+            ids = e[field]
+            if not isinstance(ids, dict) or not ids or not set(ids) <= CONNS:
+                out.append(f"{at}: {field} must be an object with keys from {sorted(CONNS)}")
+                continue
+            for conn, v in ids.items():
+                if v == "all":
+                    continue
+                if not isinstance(v, list) or not v or not all(isinstance(x, str) and x for x in v):
+                    out.append(f'{at}: {field} "{conn}" must be "all" or a non-empty list of ids')
+                    continue
+                bad = [x for x in v if x.lower().startswith("0x") and not ID.fullmatch(x)]
+                if bad:
+                    out.append(f'{at}: {field} "{conn}": ids must be 0x and 4 lowercase hex digits: {bad}')
+    if out:
+        return out
+    entries = data["verified"]
+    builds = [(e["sha256"], e["file_version"]) for e in entries]
+    if len(set(builds)) != len(builds):
+        out.append("a build (sha256, file_version) is listed twice")
+    links = [int(e["link_time"], 16) for e in entries]
+    if any(b <= a for a, b in zip(links, links[1:])):
+        out.append("entries must be sorted by link_time, oldest first, newest last, each newer than the one before: "
+                   + ", ".join(f"{e['game_version']} {e['link_time']}" for e in entries))
+    return out
+
+
+def main():
+    path = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "verified-versions.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"{path.name}: {exc}")
+        return 1
+    out = problems(data)
+    for p in out:
+        print(f"{path.name}: {p}")
+    if not out:
+        print(f"{path.name} OK")
+    return 1 if out else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
