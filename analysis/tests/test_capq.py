@@ -148,6 +148,7 @@ class Session(unittest.TestCase):
             self.assertIn(f"?{capq.H(MONSTER + '@5'):08x}", self.run_cli("ents"))
             self.run_cli("win", "0", "10")
         self.assertIn("no names from --game-files", err.getvalue())
+        self.assertFalse(os.path.exists(os.path.join(self.cache, "names.bin")))   # a failed build is not cached
 
     def test_bad_input(self):
         logs = self.args[1]
