@@ -151,11 +151,14 @@ def zone_index(visits, marks, obs, t0):
     """One entry per zone visit (instance connection with an S2C 0x001d), in time order, numbered from 1, with its
     wall-clock and video times and the markers made in it."""
     out = sorted(visits, key=lambda v: v["t_start"])
+    timed = sorted((m["t"], i) for i, m in enumerate(marks) if m["t"] is not None)
+    mt = [t for t, _ in timed]
     for n, v in enumerate(out, 1):
         v["zone"] = n
         v["time"] = at(t0, v["t_start"])
         v["video"] = video_time(obs, v["t_start"], t0)
-        v["markers"] = [m["marker"] for m in marks if m["t"] is not None and v["t_start"] <= m["t"] <= v["t_end"]]
+        v["markers"] = [marks[i]["marker"] for i in sorted(i for _, i in timed[bisect.bisect_left(mt, v["t_start"]):
+                                                                                 bisect.bisect_right(mt, v["t_end"])])]
     for m in marks:
         m["video"] = video_time(obs, m["t"], t0) if m["t"] is not None else None
     return out
@@ -197,7 +200,7 @@ def summarize(first, exe=None, scrub=None):
             by_id[r["dir"]][f"{kind} {mid}"] += 1
             if r["dir"] == "S2C" and mid == "0x0027" and kind == "instance":
                 zones.append({"part": i + 1, "seq": r["seq"], "t": r["t"], "time": at(t0, r["t"])})
-            if not all(type(r.get(f)) is int for f in ("t", "seq", "conn")):   # damaged: counted above, no zone or marker
+            if not all(type(r.get(f)) is int and abs(r[f]) < 2 ** 53 for f in ("t", "seq", "conn")):   # damaged: counted above, no zone or marker
                 continue
             # each instance S2C 0x001d starts a zone, also a second one on the same connection
             if kind == "instance" and r["dir"] == "S2C" and mid == "0x001d":
@@ -210,7 +213,7 @@ def summarize(first, exe=None, scrub=None):
             else:
                 v = cur.get(r["conn"])
             if v is not None:
-                v.update(last_part=i + 1, last_seq=r["seq"], t_end=r["t"])
+                v.update(last_part=i + 1, last_seq=r["seq"], t_end=max(v.get("t_end", r["t"]), r["t"]))   # t is not ordered
                 v["messages"] += 1
             k = bisect.bisect_left(mt, r["t"])
             if k < len(mt) and (k not in latest or (r["t"], r["seq"]) > latest[k][:2]):

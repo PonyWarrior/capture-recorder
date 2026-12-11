@@ -388,12 +388,19 @@ def scrub_text(text, names):
 
 
 def _marker_obj(line, first=False):
+    """The line as a dict if it has record.ps1's shape (keys marker/time/label once each, int or str values), else
+    None: any other line (duplicate keys, nested values, other keys) is scrubbed and checked as raw text."""
     raw = line.lstrip("\ufeff") if first else line
     try:
-        m = json.loads(raw)
+        pairs = json.loads(raw, object_pairs_hook=lambda p: p)
     except (ValueError, RecursionError):   # not JSON, a number too long for int(), nesting too deep
         return None
-    return m if isinstance(m, dict) and "marker" in m else None
+    if not isinstance(pairs, list) or len({k for k, _ in pairs}) != len(pairs):
+        return None
+    m = dict(pairs)
+    if "marker" not in m or not set(m) <= {"marker", "time", "label"} or not all(type(v) in (int, str) for v in m.values()):
+        return None
+    return m
 
 
 def marker_text(text):

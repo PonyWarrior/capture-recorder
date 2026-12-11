@@ -98,7 +98,7 @@ python capture_summary.py logs\cap.jsonl --exe "<path>\PathOfExileSteam.exe"
 M in the launcher saves a numbered marker to `capture-<time>.markers.txt` (one JSON line: number and UTC time),
 adds an OBS chapter `marker <n>`, then asks for an optional label (a second line). Keys typed while the marker is
 saved start the label; Enter ends it, Backspace edits it, Ctrl+C stops the recording. S, N, C or M typed alone as the
-label runs that key. After the game closed, M and N are refused. At S the session summary lists every zone visit and
+label runs that key. After the game closed, M and N are refused, and a label typed while it closed is not saved. At S the session summary lists every zone visit and
 places each marker in its part, record, zone and video time; see the README's
 [Zone index and markers](../README.md#zone-index-and-markers). Labels are scrubbed and checked like the other text
 files: don't type names into them.

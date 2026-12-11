@@ -885,6 +885,14 @@ class Summary(unittest.TestCase):
             write_jsonl(Path(f"{base}.jsonl"), recs + [rec(5, 2, "S2C", area(9, 0x02e1, 83))])
             sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
             self.assertEqual([x["first_seq"] for x in sm["zones"]], [2, 5, 5])
+            # a later record of zone 2 with an earlier t keeps the zone's end; an area record with a t past float range
+            # is counted but makes no zone; a marker at the zone's end is in it
+            write_jsonl(Path(f"{base}.jsonl"), recs + [dict(rec(7, 2, "S2C", b"\x12\x34"), t=1),
+                                                       dict(rec(8, 2, "S2C", area(9, 0x02e1, 83)), t=10 ** 400)])
+            Path(f"{base}.markers.txt").write_text(json.dumps({"marker": 1, "time": at(5)}) + "\n", encoding="utf-8")
+            sm, text = capture_summary.write(Path(f"{base}.jsonl"))
+            self.assertEqual([(x["first_seq"], x["t_end"], x["messages"], x["markers"]) for x in sm["zones"]],
+                             [(2, 3, 2, []), (5, 5, 2, [1])])
             # an unreadable markers file (here a folder): no markers, the summary is still written
             Path(f"{base}.markers.txt").unlink(); Path(f"{base}.markers.txt").mkdir()
             sm, _ = capture_summary.write(Path(f"{base}.jsonl"))
@@ -901,6 +909,11 @@ class Summary(unittest.TestCase):
             self.assertEqual((m[0]["marker"], m[0]["t"]), (1, 4)); self.assertNotIn("Tim", m[0]["label"])
             self.assertFalse(scrub_capture.text_hits(scrub_capture.marker_text(json.dumps({"marker": 1, "time": at(4)})),
                                                      names))
+        # lines not in record.ps1's shape are scrubbed and checked whole: a duplicate key, a nested value, a name as key
+        for line in ('{"marker": 1, "label": "Alice", "label": "x"}', '{"marker": 1, "note": {"who": "Alice"}}',
+                     '{"marker": 1, "Alice": ""}'):
+            self.assertNotIn("Alice", scrub_capture.scrub_markers(line, {"Alice"}))
+            self.assertTrue(scrub_capture.text_hits(scrub_capture.marker_text(line), {"Alice"}))
 
 
 class Scripts(unittest.TestCase):

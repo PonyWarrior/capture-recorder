@@ -217,11 +217,13 @@ order: area hash (the WorldAreas `HASH16`; the summary has no area names, map th
 the game data), area level (0 = the area's own level), connection, the part and `seq` range, `t` range, message
 count, wall-clock and video time, and the markers made in it. Each marker (`capture-<t>.markers.txt`: number, UTC
 time; saved at the key press, the label you type after it as a second line) gets the latest record at or before it
-(part, `seq`, `t`) and its video time. Labels are scrubbed and
-checked like the other text files (the label values only, not the JSON keys): don't type names into them. A marker's time is when the launcher reads the M key:
+(its part and `seq`; the marker's `t` is its own time) and its video time. Labels are scrubbed and
+checked like the other text files (the label values only, not the JSON keys; a line not in the recorder's own shape is
+scrubbed and checked whole): don't type names into them. A marker's time is when the launcher reads the M key:
 within about 0.3 s of the press, or when a running C check or N ends if you press M during one. Keys typed while the
 marker is saved start its label (Enter ends it, Backspace edits it); Ctrl+C stops the recording, also at the
-label prompt. After the game closed, M is refused. S, N, C or M typed alone as the label runs
+label prompt (AltGr+C types a character). After the game closed, M is refused, and a label typed while it closed
+is not saved (the marker is). S, N, C or M typed alone as the label runs
 that key right after it (M: the next marker). The session
 text lists the first 200 zones and markers (all are in the `.summary.json`); in a sampled part (`--samples K`) the
 zones cover the kept records only.

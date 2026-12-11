@@ -137,6 +137,27 @@ function Check($file = $cur) {
 # The marker is saved first, so closing the window at the label prompt keeps it; the label comes as a second line.
 # capture_summary.py places each in its part, record and zone.
 $markerN = 0
+# AltGr is Ctrl+Alt on Windows: AltGr+C types a character on some layouts, it must not stop the recording
+function IsCtrlC($k) { $k.Key -eq 'C' -and ($k.Modifiers -band [ConsoleModifiers]::Control) -and -not ($k.Modifiers -band [ConsoleModifiers]::Alt) }
+# Reads the recorder's new log lines and returns the state (waiting, recording, detached); also called during a marker.
+function Poll {
+    if (Test-Path $log) {
+        $lines = @(Get-Content $log -Encoding utf8)
+        foreach ($l in @($lines | Select-Object -Skip $script:lastLine) | Where-Object { $_ }) {
+            if ($l -match '"type": "error"') { Big "RECORDER ERROR: $l" Red; Say 'Press S, close the game, and keep this window''s text.' Red }
+            elseif ($l -match '^\{"attached"' -and $script:state -ne 'recording') {
+                $script:state = 'recording'
+                Big 'RECORDING part 1. Log in and play. M = marker, N = next item, C = check this part, S = stop.' Green
+                Say 'M marks a moment (e.g. right before you open a strongbox): numbered, with an optional label and an OBS chapter.'
+                Say 'Check (C) once you are in town and have walked a few steps, and again after your first zone change.'
+                Say 'Several items in one session: after each item press N (the item is saved and checked, recording goes on).'
+            }
+            elseif ($l -match '^\{"detached"') { $script:state = 'detached'; Big 'The game closed or restarted: recording ended.' Yellow }
+        }
+        $script:lastLine = $lines.Count
+    }
+    return $script:state
+}
 # Returns a key (S, N, C, M) typed alone as the label, or S for Ctrl+C, for the loop to run next; else ''.
 function Marker {
     $script:markerN++
@@ -156,7 +177,7 @@ function Marker {
             $echo = $true
         }
         $k = [Console]::ReadKey($true)
-        if ($k.Key -eq 'C' -and ($k.Modifiers -band [ConsoleModifiers]::Control)) {
+        if (IsCtrlC $k) {
             if ($echo) { Write-Host '' }
             Say "Marker $n saved; stopping." Green; return 'S'
         }
@@ -169,6 +190,7 @@ function Marker {
     $label = $typed.Trim()
     if ('S', 'N', 'C', 'M' -contains $label) { return $label.ToUpper() }
     $shown = ''
+    if ($label -and (Poll) -ne 'recording') { Say "Label not saved: the game closed while you typed it; marker $n is saved." Yellow; return '' }
     if ($label) {
         try { Add-Content "$p.markers.txt" -Encoding utf8 (@{ marker = $n; label = $label } | ConvertTo-Json -Compress); $shown = " ($label)" }
         catch { Say "Label not saved ($($_.Exception.Message)); marker $n is." Red }
@@ -222,28 +244,15 @@ $state = 'waiting'; $lastLine = 0
 $stopped = $false; $userStop = $false
 try {
     while (-not $proc.HasExited) {
-        if (Test-Path $log) {
-            $lines = @(Get-Content $log -Encoding utf8)
-            foreach ($l in @($lines | Select-Object -Skip $lastLine) | Where-Object { $_ }) {
-                if ($l -match '"type": "error"') { Big "RECORDER ERROR: $l" Red; Say 'Press S, close the game, and keep this window''s text.' Red }
-                elseif ($l -match '^\{"attached"' -and $state -ne 'recording') {
-                    $state = 'recording'
-                    Big 'RECORDING part 1. Log in and play. M = marker, N = next item, C = check this part, S = stop.' Green
-                    Say 'M marks a moment (e.g. right before you open a strongbox): numbered, with an optional label and an OBS chapter.'
-                    Say 'Check (C) once you are in town and have walked a few steps, and again after your first zone change.'
-                    Say 'Several items in one session: after each item press N (the item is saved and checked, recording goes on).'
-                }
-                elseif ($l -match '^\{"detached"') { $state = 'detached'; Big 'The game closed or restarted: recording ended.' Yellow }
-            }
-            $lastLine = $lines.Count
-        }
+        Poll | Out-Null
         if ([Console]::KeyAvailable) {
             $k = [Console]::ReadKey($true)
-            $ctrlC = $k.Key -eq 'C' -and $k.Modifiers -band [ConsoleModifiers]::Control
+            $ctrlC = IsCtrlC $k
             $key = "$($k.Key)"
             if ($key -eq 'M') {
                 if ($state -ne 'recording') { Say "Not recording$(if ($state -eq 'waiting') { ' yet: start the game first' } else { ': the game closed' })." Yellow }
-                else { do { $key = Marker } while ($key -eq 'M') }   # an M label: the next marker
+                else { do { $key = Marker } while ($key -eq 'M' -and (Poll) -eq 'recording') }   # an M label: the next marker
+                if ($key -eq 'M') { Say 'Not recording: the game closed.' Yellow }
             }
             if ($key -eq 'S' -or $ctrlC) { $userStop = $true; break }
             if ($key -eq 'C') { Check | Out-Null; Say ''; Say "Recording part $part ... (M = marker, N = next item, C = check, S = stop)" }
