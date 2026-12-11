@@ -20,6 +20,7 @@ To check the tools work on your machine without touching the game:
 
 ```
 python tests\test_capture_tools.py
+python analysis\tests\test_capq.py
 ```
 
 It needs `frida`, `pefile` and Node.js installed, but no client: it doesn't start or attach to anything, and it uses

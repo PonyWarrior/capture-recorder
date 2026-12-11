@@ -87,6 +87,7 @@ python capture_summary.py logs\cap.jsonl --exe "<path>\PathOfExileSteam.exe"
 | `capture_compare.py` | compares a capture byte for byte with the packet trace logs of a server you run yourself |
 | `obs_sync.py` | optional OBS sync (obs-websocket v5, standard library only) |
 | `tests\` | self-tests, no client needed: `python tests\test_capture_tools.py` |
+| `analysis\` | `capq.py`: query a recorded session (zones, entities, time windows, ids, decoded messages); `decoders.py`, `messages-3.30.json`; self-tests `python analysis\tests\test_capq.py` |
 
 ## Output (one JSON object per line)
 
@@ -231,6 +232,32 @@ marker time more than a day before the recording or two days after it is kept bu
 label to 200 characters. If nothing was recorded, the markers file is deleted. The session
 text lists the first 200 zones and markers (all are in the `.summary.json`); in a sampled part (`--samples K`) the
 zones cover the kept records only.
+
+## Analysing a session (analysis\)
+
+`capq.py` loads every part of a session once (cached under `analysis\cache\` once the session is stopped and has its
+`.summary.json`; git-ignored: it holds the capture's bytes, keep it as private as the logs) and answers the questions you otherwise script again for each capture:
+
+    python -I analysis\capq.py 20250101-120000 zones                   zone visits, area, level, video time
+    python -I analysis\capq.py 20250101-120000 ents Breach --zone 8    objects created in zone 8: lifetime and name
+    python -I analysis\capq.py 20250101-120000 win 1890 1895 --zone 8  everything in a time window, per-frame chatter folded
+    python -I analysis\capq.py 20250101-120000 ids --zone 8            message counts per id, with known meanings
+    python -I analysis\capq.py 20250101-120000 find 01c7 --dec         every message of an id, decoded where a decoder exists
+
+`messages-3.30.json` holds what each message id is known to mean (name, layout, SOURCED or ESTIMATED, whether it is
+per-frame noise) and `decoders.py` the byte decoders for the ones worked out (area info, object create/remove/death,
+position, movement, facing, inventories, stash tab list, Breach ring). Add to both as you learn more; the self-tests use
+made-up bytes only, never a real capture's.
+
+Names need the game's data, which this repository does not ship: `--client-db` takes an SQLite export of the data
+tables (WorldAreas for area names and levels, MonsterVarieties and any table holding `Metadata/` paths for object
+names, which are MurmurHash2 of the path, `<variety>@<level>` for monsters) and `--game-files` a zip of the
+`.ot`/`.ao` files. Without them areas and objects show as hashes. `--logs` points at another logs folder (default
+`logs\`), `--cache` at another cache folder, and `--conn N` picks a connection instead of a `--zone` (`zones` takes
+neither). The path options
+can also live in a git-ignored `analysis\capq.local.json`, keys with underscores and paths relative to `analysis\`,
+e.g. `{"logs": "../logs", "client_db": "../data/client.db"}`. The caches are rebuilt when the logs or the data files
+change.
 
 ## Other limits
 
