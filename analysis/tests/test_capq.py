@@ -2,7 +2,7 @@
 
     python -I tests/test_capq.py
 """
-import contextlib, io, json, os, sqlite3, struct, sys, tempfile, unittest
+import contextlib, io, json, os, sqlite3, struct, sys, tempfile, unittest, unittest.mock, zipfile
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import capq, decoders  # noqa: E402
@@ -13,8 +13,13 @@ MONSTER = "Metadata/Monsters/Synthetic/Blob"
 def msg(mid, body): return struct.pack('>H', mid) + body
 
 
-def area_msg(inst, h, level, league=b"Test"):
-    return msg(0x001d, struct.pack('>IHH', inst, h, len(league)) + league + bytes(8) + bytes([0x40, 0, 0, level, 0, 0])
+def ws(s):   # compact wide string: u16 code points; < 0x80 one byte, BMP 0x80 + u16 LE, else 0xC0 + u32 LE
+    return struct.pack('>H', len(s)) + b''.join(bytes([ord(c)]) if ord(c) < 0x80 else b'\x80' + struct.pack('<H', ord(c))
+                                                 if ord(c) < 0x10000 else b'\xc0' + struct.pack('<I', ord(c)) for c in s)
+
+
+def area_msg(inst, h, level, league="Test"):
+    return msg(0x001d, struct.pack('>IH', inst, h) + ws(league) + bytes(8) + bytes([0x40, 0, 0, level, 0, 0])
                + struct.pack('>H', 0) + struct.pack('>H', 0) + b'\x00' + struct.pack('>H', 0) + b'\x02' + b'\x05\x7f' + b'\x01\x03')
 
 
@@ -48,6 +53,14 @@ class Decoders(unittest.TestCase):
         a = decoders.area_info(area_msg(7, 0x1234, 0))
         self.assertEqual((a["instance"], a["area_hash"], a["league"], a["level"]), (7, 0x1234, "Test", 0))
         self.assertEqual(a["stats"], [(5, -1), (1, 3)])
+        b = area_msg(9, 0x02e1, 83, "Caf\u00e9\U0001d11e")   # the league is a wide string, not UTF-8 bytes
+        a = decoders.area_info(b)
+        self.assertEqual((a["league"], a["level"], a["stats"]), ("Caf\u00e9\U0001d11e", 83, [(5, -1), (1, 3)]))
+        self.assertIn("error", decoders.decode(True, area_msg(9, 0x02e1, 83, "ab")[:12]))   # string past the end
+        sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+        import capture_summary   # the session summary's zone index reads the same message: the two must agree
+        s = capture_summary.area(b)
+        self.assertEqual((int(s["instance"], 16), int(s["area_hash"], 16), s["level"]), (a["instance"], a["area_hash"], a["level"]))
 
     def test_objects(self):
         self.assertEqual(decoders.create(create_msg(9, 0xabc, 300, 400)), {"id": 9, "order": 1, "check": 0, "type": 0xabc, "x": 300, "y": 400})
@@ -57,9 +70,9 @@ class Decoders(unittest.TestCase):
         self.assertEqual(decoders.action(act), {"id": 9, "x": 12, "y": 34})
 
     def test_stash_tabs(self):
-        tab = struct.pack('>II', 1, 2) + struct.pack('>H', 3) + b"Tab" + struct.pack('>H', 1) + b"x" + struct.pack('>HBBH', 0, 0x10, 0, 0xffff) + b'\x01\x02\x03\x07' + b'\x09'
+        tab = struct.pack('>II', 1, 2) + ws("T\u00e4b") + struct.pack('>H', 1) + b"x" + struct.pack('>HBBH', 0, 0x10, 0, 0xffff) + b'\x01\x02\x03\x07' + b'\x09'
         t = decoders.stash_tabs(msg(0x013e, b'\x01\x00' + struct.pack('>H', 1) + tab))
-        self.assertEqual((t["tabs"][0]["name"], t["tabs"][0]["type"], t["tabs"][0]["byte"], t["rest"]), ("Tab", 7, 9, 0))
+        self.assertEqual((t["tabs"][0]["name"], t["tabs"][0]["type"], t["tabs"][0]["byte"], t["rest"]), ("T\u00e4b", 7, 9, 0))
 
     def test_inventory(self):
         item = struct.pack('>HI', 6, 0xdead) + struct.pack('<H', 1)
@@ -162,10 +175,12 @@ class Session(unittest.TestCase):
         with open(os.path.join(logs, "capture-20000101-000000-part3.jsonl"), "w", encoding="utf-8") as f:
             for seq, b in enumerate([area_msg(4, 0x1234, 0)[:7], msg(0x02cb, b'\x00\x01'), b'\x01'], 7):
                 f.write(json.dumps({"seq": seq, "t": 6000, "dir": "S2C", "conn": 4, "len": len(b), "hex": b.hex()}) + "\n")
+            f.write('{"hex": "zz"}\n{"hex": "0001"}\n"hexdump"\n{"seq": 9, "t": null, "dir": "S2C", "conn": 4, "hex": "0001"}\n'
+                    '{"client": "header line, no bytes"}\n')   # damaged records: counted, the rest still read
             f.write('{"seq": 10, "t": 60')   # cut off mid-write
         with contextlib.redirect_stderr(io.StringIO()) as err:
             out = self.run_cli("zones")
-        self.assertIn("3 part(s), 10 records", out); self.assertIn("1 unreadable line", err.getvalue())
+        self.assertIn("3 part(s), 10 records", out); self.assertIn("5 unreadable line", err.getvalue())
         out = self.run_cli("win", "5", "7", "--conn", "4")
         self.assertIn("0x02cb", out); self.assertIn("0x????", out); self.assertNotIn("0x-001", out)   # short records
         self.assertIn("0x????", self.run_cli("ids", "--conn", "4"))
@@ -175,9 +190,47 @@ class Session(unittest.TestCase):
             self.assertEqual(capq.main(["20000101-000000", "find", *self.args]), 2)
             self.assertEqual(capq.main(["20000101-000000", "win", "a", "b", *self.args]), 2)
         with self.assertRaises(SystemExit): capq.main(["../x", "zones", *self.args])
+        with self.assertRaises(SystemExit): capq.main(["20000101-000000", "find", "02cb", "--head", "-1", *self.args])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(capq.main(["20000101-000000", "win", "nan", "10", *self.args]), 2)
         with open(os.path.join(logs, "capture-20000101-000000.summary.json"), "w", encoding="utf-8") as f:
             json.dump({"recorder": {"t0": None}, "obs": [{"record_start": "2000-01-01T00:00:08Z"}]}, f)   # .log lost
         self.assertIn("video --:--", self.run_cli("zones"))
+        with open(os.path.join(logs, "capture-20000101-000000.summary.json"), "w", encoding="utf-8") as f:
+            json.dump({"recorder": {"t0": "2000-01-01T00:00:10Z"}, "obs": [{"record_start": "2000-01-01T00:00:12Z"}]}, f)
+        out = self.run_cli("zones").splitlines()   # OBS started 2 s after the recorder: no negative video times
+        self.assertIn("video --:--", out[1]); self.assertIn("video 00:03.000", out[2])
+
+    def test_missing_part_and_bad_config(self):
+        logs = self.args[1]
+        os.rename(os.path.join(logs, "capture-20000101-000000-part2.jsonl"), os.path.join(logs, "capture-20000101-000000-part3.jsonl"))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            out = self.run_cli("zones")
+        self.assertIn("part(s) 2 missing", err.getvalue()); self.assertIn("conn   3 part 3", out)   # its real number
+        local = os.path.join(self.tmp.name, "capq.local.json"); capq.LOCAL = local
+        for text, said in (("{", "ignored"), ('{"logs": null, "cache": 5, "x": 1}', "'x' ignored")):
+            with open(local, "w", encoding="utf-8") as f: f.write(text)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertIn("2 part(s)", self.run_cli("zones"))
+            self.assertIn(said, err.getvalue())
+        capq.configure([]); self.assertEqual(capq.CFG["logs"], capq.DEFAULTS["logs"])   # null keeps the default
+        self.assertNotIn("x", capq.CFG)
+
+    def test_names_edge_inputs(self):
+        c = sqlite3.connect(self.dbp)   # a table name with a quote in it
+        c.execute('create table "a""b" (p text)'); c.execute('insert into "a""b" values (?)', ("Metadata/Quoted/Thing",)); c.commit(); c.close()
+        capq.configure(["--cache", self.cache, "--client-db", self.dbp])
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(capq.names().get(capq.H("Metadata/Quoted/Thing")), "Metadata/Quoted/Thing")
+        self.assertEqual(err.getvalue(), "")
+        zp = os.path.join(self.tmp.name, "game.zip")
+        with zipfile.ZipFile(zp, "w") as z: z.writestr("x.ot", "Metadata/Zip/Thing")
+        capq.configure(["--cache", self.cache, "--client-db", self.dbp, "--game-files", zp])
+        with unittest.mock.patch.object(zipfile.ZipFile, "read", side_effect=NotImplementedError("compression type 9")), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            capq.names()
+        self.assertIn("no names from --game-files", err.getvalue())
+        self.assertEqual(capq.names().get(capq.H("Metadata/Zip/Thing")), "Metadata/Zip/Thing")   # the failed build was not cached
 
     def test_cache(self):
         self.assertIn("7 records", self.run_cli("zones"))
@@ -198,6 +251,16 @@ class Session(unittest.TestCase):
             c = sqlite3.connect(self.dbp); c.execute("delete from MonsterVarieties"); c.commit(); c.close()
             os.utime(self.dbp, ns=(0, 0))
             self.assertNotIn(capq.H(MONSTER + "@5"), capq.names())   # a changed input rebuilds the names
+        pk = os.path.join(self.cache, "capture-20000101-000000.bin")
+        src = capq.inputs([os.path.join(self.args[1], f"capture-20000101-000000{s}.jsonl") for s in ("", "-part2", "-part3")])
+        self.assertIsNotNone(capq.read_cache(pk, src))
+        with unittest.mock.patch.object(capq, "CACHE_VERSION", capq.CACHE_VERSION + 1):
+            self.assertIsNone(capq.read_cache(pk, src))   # a cache from another capq version is rebuilt
+        blocked = os.path.join(self.tmp.name, "afile"); open(blocked, "w").close()   # --cache that can't be a folder
+        self.args[3] = blocked
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIn("3 part(s), 8 records", self.run_cli("zones"))
+        self.assertIn("cache not written", err.getvalue())
 
 
 if __name__ == "__main__":

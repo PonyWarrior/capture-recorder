@@ -18,14 +18,16 @@ Paths (options, else capq.local.json next to this file, paths in it relative to 
   capq.local.json uses the same names with underscores, e.g. {"logs": "../logs", "client_db": "../data/client.db"}.
 Message meanings: messages-3.30.json (shared, hand-kept; add what you learn). Byte decoders: decoders.py.
 """
-import collections, contextlib, datetime, json, marshal, os, pathlib, re, sqlite3, struct, sys, zipfile, zlib
+import collections, contextlib, datetime, json, marshal, math, os, pathlib, re, sqlite3, struct, sys, zipfile, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL = os.path.join(HERE, "capq.local.json")   # optional per-machine defaults (git-ignored)
 sys.path.insert(0, HERE)
 import decoders  # noqa: E402
 
-CFG = {"logs": os.path.join(HERE, "..", "logs"), "cache": os.path.join(HERE, "cache"), "client_db": None, "game_files": None}
+DEFAULTS = {"logs": os.path.join(HERE, "..", "logs"), "cache": os.path.join(HERE, "cache"), "client_db": None, "game_files": None}
+CFG = dict(DEFAULTS)
+CACHE_VERSION = 2   # raise when the cached shapes change (record tuple, names rules): old caches are then rebuilt
 
 
 def read_json(p):
@@ -42,22 +44,36 @@ def read_cache(p, built_from):
     marshal: plain data only, loading it runs no code."""
     try:
         with open(p, 'rb') as f: src, v = marshal.load(f)
-        return v if src == built_from else None
+        return v if src == (CACHE_VERSION, built_from) else None
     except (OSError, EOFError, ValueError, TypeError):
         return None
 
 
 def write_cache(p, built_from, v):
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p + '.tmp', 'wb') as f: marshal.dump((built_from, v), f)
-    os.replace(p + '.tmp', p)   # an interrupted write never leaves a half cache behind
+    """Best effort: a cache only saves time, so a write that fails (read-only folder, another capq replacing the same
+    file) warns and the query goes on. A per-process temp file, replaced in one step: never a half cache."""
+    tmp = f"{p}.{os.getpid()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(tmp, 'wb') as f: marshal.dump(((CACHE_VERSION, built_from), v), f)
+        os.replace(tmp, p)
+    except OSError as e:
+        print(f"capq: cache not written ({e})", file=sys.stderr)
+        with contextlib.suppress(OSError): os.remove(tmp)
 
 
 def configure(args):
     """Fill CFG from capq.local.json, then from --logs/--cache/--client-db/--game-files (removed from args)."""
+    CFG.clear(); CFG.update(DEFAULTS)
+    local = {}
     if os.path.exists(LOCAL):
-        for k, v in read_json(LOCAL).items():
-            CFG[k] = os.path.normpath(os.path.join(HERE, v)) if v else None
+        try: local = read_json(LOCAL)
+        except (OSError, ValueError) as e: print(f"capq: {LOCAL} ignored ({e})", file=sys.stderr)
+    for k, v in (local.items() if isinstance(local, dict) else ()):
+        if k not in DEFAULTS or not isinstance(v, (str, type(None))):
+            print(f"capq: capq.local.json: {k!r} ignored (known: {', '.join(DEFAULTS)}; a path or null)", file=sys.stderr)
+        elif v: CFG[k] = os.path.normpath(os.path.join(HERE, v))
+        elif k in ("client_db", "game_files"): CFG[k] = None   # null or "": off; logs/cache keep their default
     for k in list(CFG):
         v = opt(args, '--' + k.replace('_', '-'), None, str)
         if v is not None: CFG[k] = v
@@ -108,7 +124,7 @@ def names():
             except sqlite3.Error as e:   # connect is lazy: a non-database file only fails here
                 print(f"capq: no names from --client-db ({e})", file=sys.stderr); c, ok = None, False
         try: _zip_paths(rx, paths)
-        except (OSError, EOFError, zipfile.BadZipFile, zlib.error) as e:
+        except (OSError, EOFError, zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError) as e:   # Runtime: encrypted, NotImplemented: compression
             print(f"capq: no names from --game-files ({e})", file=sys.stderr); ok = False
         paths |= {p.rsplit('.', 1)[0] for p in paths if p.endswith(('.ot', '.ao', '.otc', '.aoc'))}
         for p in paths: table.setdefault(H(p), p)
@@ -124,7 +140,7 @@ def names():
 
 def _db_paths(c, rx, paths):
     for (t,) in c.execute("select name from sqlite_master where type='table'").fetchall():
-        for row in c.execute(f'select * from "{t}"'):
+        for row in c.execute('select * from "{}"'.format(t.replace('"', '""'))):
             for v in row:
                 if isinstance(v, str) and 'Metadata/' in v: paths.update(rx.findall(v))
 
@@ -163,7 +179,12 @@ class Session:
         self.name = name if name.startswith('capture-') else 'capture-' + name
         base = os.path.join(self.logs, self.name)
         if not os.path.exists(base + '.jsonl'): raise SystemExit(f"no {base}.jsonl")
-        self.files = [base + '.jsonl'] + [f"{base}-part{i}.jsonl" for i in range(2, 100) if os.path.exists(f"{base}-part{i}.jsonl")]
+        rx = re.compile(re.escape(self.name) + r'-part(\d+)\.jsonl')
+        more = sorted((int(m[1]), os.path.join(self.logs, f)) for f in os.listdir(self.logs) if (m := rx.fullmatch(f)))
+        self.parts = [(1, base + '.jsonl')] + more   # (part number as recorded, path)
+        self.files = [f for _, f in self.parts]
+        missing = sorted(set(range(1, self.parts[-1][0] + 1)) - {k for k, _ in self.parts})
+        if missing: print(f"capq: {self.name}: part(s) {', '.join(map(str, missing))} missing", file=sys.stderr)
         self.off = video_offset(base)
         self.recs = self._load()
 
@@ -171,28 +192,31 @@ class Session:
         pk, src = os.path.join(CFG['cache'], self.name + '.bin'), inputs(self.files)
         out = read_cache(pk, src)
         if out is None:
-            out = load(self.files); write_cache(pk, src, out)
+            out = load(self.parts); write_cache(pk, src, out)
         return out
 
     def vt(self, t):
-        if self.off is None: return '--:--'
+        if self.off is None or t + self.off < 0: return '--:--'   # before OBS started
         s = t + self.off; return f"{int(s // 60):02d}:{s % 60:06.3f}"
 
     def zones(self):
         return zones(self.recs, areas())
 
 
-def load(files):
-    """Records of all parts as (part, seq, t s, s2c, conn, id, bytes); records without bytes are skipped."""
+def load(parts):
+    """Records of all (part number, path) as (part, seq, t s, s2c, conn, id, bytes); lines without bytes (headers) are
+    skipped, unreadable ones counted."""
     out, bad = [], 0
-    for part, f in enumerate(files, 1):
-        with open(f, encoding='utf-8') as lines:
+    for part, f in parts:
+        with open(f, encoding='utf-8', errors='replace') as lines:
             for line in lines:
-                try: r = json.loads(line)
-                except ValueError: bad += 1; continue   # e.g. the last line, cut off when the recorder died
-                if 'hex' not in r: continue
-                b = bytes.fromhex(r['hex'])
-                out.append((part, r['seq'], r['t'] / 1000, r['dir'] == 'S2C', r['conn'], int.from_bytes(b[:2], 'big') if len(b) >= 2 else -1, b))
+                try:   # e.g. the last line, cut off when the recorder died, or one damaged record
+                    r = json.loads(line)
+                    if not isinstance(r, dict): raise TypeError
+                    if 'hex' not in r: continue
+                    b = bytes.fromhex(r['hex'])
+                    out.append((part, r['seq'], r['t'] / 1000, r['dir'] == 'S2C', r['conn'], int.from_bytes(b[:2], 'big') if len(b) >= 2 else -1, b))
+                except (ValueError, KeyError, TypeError): bad += 1
     if bad: print(f"capq: {bad} unreadable line(s) skipped", file=sys.stderr)
     return out
 
@@ -257,11 +281,14 @@ def main(argv):
     argv = list(argv); configure(argv)
     zone = opt(argv, '--zone', None, int); conn = opt(argv, '--conn', None, int)
     head = opt(argv, '--head', 48, int); dec = flag(argv, '--dec'); allm = flag(argv, '--all')
+    if head < 0: raise SystemExit("--head: 0 or more")
     if len(argv) < 2 or argv[1] not in USAGE or not USAGE[argv[1]][0] <= len(argv) - 2 <= USAGE[argv[1]][1]:
         print(__doc__); return 2
     S, cmd, args = Session(argv[0]), argv[1], argv[2:]
     try:
-        if cmd == 'win': a, z = float(args[0]), float(args[1])
+        if cmd == 'win':
+            a, z = float(args[0]), float(args[1])
+            if not (math.isfinite(a) and math.isfinite(z)): raise ValueError
         if cmd == 'find': mid = int(args[0], 16)
     except ValueError:
         print(__doc__); return 2

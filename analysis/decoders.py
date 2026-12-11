@@ -29,6 +29,17 @@ def ci(b, i):
     return struct.unpack_from('>i', b, i + 1)[0], i + 5
 
 
+def wstr(b, i):
+    """Compact wide string at b[i] -> (text, next index): u16 code-point count, then per code point one byte (< 0x80),
+    0x80 + UTF-16LE unit or 0xC0 + u32 LE. The same rule as scrub_capture.wstr (capture_summary.area uses that one)."""
+    n = struct.unpack_from('>H', b, i)[0]; i += 2; s = []
+    for _ in range(n):
+        c = b[i]; w = 1 if c < 0x80 else 3 if c == 0x80 else 5 if c == 0xc0 else 0
+        if not w or i + w > len(b): raise ValueError("wide string does not fit")
+        s.append(chr(c) if w == 1 else chr(min(int.from_bytes(b[i + 1:i + w], 'little'), 0x10ffff))); i += w
+    return ''.join(s), i
+
+
 def oid(b):
     """The u32 object id right after the message id (0x01b5, 0x01b8, 0x01c6, 0x01c7, 0x02c2, 0x02cc, 0x02cd)."""
     return struct.unpack_from('>I', b, 2)[0]
@@ -38,8 +49,7 @@ def area_info(b):
     """S2C 0x001d: the zone's area. level 0 = the area's own level (towns, hideouts): use WorldAreas.AreaLevel."""
     i = 2
     inst, area = struct.unpack_from('>IH', b, i); i += 6
-    n = struct.unpack_from('>H', b, i)[0]; i += 2
-    league = b[i:i + n].decode('utf-8', 'replace'); i += n
+    league, i = wstr(b, i)
     seed = b[i:i + 8].hex(); i += 8
     f0, f1, f2 = b[i:i + 3]; i += 3
     level = b[i]; i += 3
@@ -144,7 +154,7 @@ def stash_tabs(b):
     kind, u29, cnt = b[2], b[3], struct.unpack_from('>H', b, 4)[0]; p = 6; tabs = []
     for i in range(cnt):
         inv, col = struct.unpack_from('>II', b, p); p += 8
-        ln = struct.unpack_from('>H', b, p)[0]; name = b[p + 2:p + 2 + ln].decode('utf-8', 'replace'); p += 2 + ln
+        name, p = wstr(b, p)
         ln = struct.unpack_from('>H', b, p)[0]; sid = b[p + 2:p + 2 + ln].decode('utf-8', 'replace'); p += 2 + ln
         pos, fl, ld, par = struct.unpack_from('>HBBH', b, p); p += 6
         t = {"index": i, "inventory": inv, "colour_id": col, "name": name, "id": sid, "pos": pos, "flags": fl, "ld": ld,
