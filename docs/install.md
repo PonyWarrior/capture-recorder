@@ -39,8 +39,7 @@ Do you understand this risk and accept it? (yes/no):
   be asked again yourself.
 - The launcher asks right after its Python check. `frida\run.py` asks too when it is started from a console, and
   refuses to run when there is no console to ask in (for example started hidden by another program):
-  `The risk warning (README.md) has not been accepted yet, and there is no console to ask in. Run
-  `python consent.py` (or Record capture.cmd) in a console and answer yes.`
+  ``The risk warning (README.md) has not been accepted yet, and there is no console to ask in. Run `python consent.py` (or Record capture.cmd) in a console and answer yes.``
 - To answer once without recording: `python consent.py`.
 
 Next: [Recording](recording.md).

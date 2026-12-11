@@ -124,8 +124,8 @@ new test session from step 3.
    the number of characters and the names are `58` bytes (`X`); the message right before the first instance connection (`#2i`) is the instance info and is redacted; on the
    instance connection `0x000f` and `0x000e` are redacted. A different id in one of these places means the id moved:
    update `CHAR_LIST_IDS` and `LAYOUTS` in `scrub_capture.py`, `REDACT` in `frida/record-all.js`, and the ids
-   `check_capture.py` looks for, with tests. `scrub_capture.py`'s output also says `scrubbed character list 1` when it
-   blanked a list.
+   `check_capture.py` looks for, with tests. Because `run.py` already scrubs the character list live, the final
+   `scrub_capture.py` pass usually prints `scrubbed nothing new`; confirm the `0x0017` record has `"scrubbed"` set.
 3. **Zone change.** `check_capture.py` says `zone-change ticket 0x0027: N redacted` and `zone change recorded`.
 4. **Names.** Search every part and the text files for your account name, each character name on the list, your guild
    name and one friend's name, with the command in

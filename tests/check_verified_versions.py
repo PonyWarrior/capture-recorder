@@ -38,17 +38,19 @@ def problems(data):
             out.append(f"{at}: game_version must be a non-empty string")
         if e["exe"] not in client_version.GAME_EXES:
             out.append(f"{at}: exe must be one of {client_version.GAME_EXES}")
-        if e["file_version"] is not None and not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", str(e["file_version"])):
+        if e["file_version"] is not None and (not isinstance(e["file_version"], str)
+                                              or not re.fullmatch(r"\d+\.\d+\.\d+\.\d+", e["file_version"])):
             out.append(f"{at}: file_version must be null or a.b.c.d")
         if type(e["size"]) is not int or e["size"] <= 0:
             out.append(f"{at}: size must be a positive integer")
-        if not re.fullmatch(r"0x[0-9a-f]{8}", str(e["link_time"])):
-            out.append(f"{at}: link_time must be 0x and 8 lowercase hex digits")
-        if not re.fullmatch(r"[0-9a-f]{64}", str(e["sha256"])):
+        if (not isinstance(e["link_time"], str) or not re.fullmatch(r"0x[0-9a-f]{8}", e["link_time"])
+                or int(e["link_time"], 16) == 0):
+            out.append(f"{at}: link_time must be 0x and 8 lowercase hex digits (non-zero)")
+        if not isinstance(e["sha256"], str) or not re.fullmatch(r"[0-9a-f]{64}", e["sha256"]):
             out.append(f"{at}: sha256 must be 64 lowercase hex digits")
         try:
-            datetime.date.fromisoformat(str(e["verified"]))
-            ok = re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(e["verified"]))
+            ok = (isinstance(e["verified"], str) and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}", e["verified"]))
+                  and bool(datetime.date.fromisoformat(e["verified"])))
         except ValueError:
             ok = False
         if not ok:

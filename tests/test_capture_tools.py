@@ -1213,6 +1213,7 @@ class VerifiedVersions(unittest.TestCase):   # tests/check_verified_versions.py,
 
     def test_bad_fields_refused(self):
         for changes, says in (({"sha256": "AB" * 32}, "sha256"), ({"link_time": "6b0cc6a4"}, "link_time"),
+                              ({"link_time": "0x00000000"}, "non-zero"), ({"file_version": 1234}, "file_version"),
                               ({"verified": "11/12/2026"}, "verified"), ({"exe": "Game.exe"}, "exe"),
                               ({"scrubbed": {"login S2C": ["0x17"]}}, "4 lowercase hex"),
                               ({"redacted": {"chat": "all"}}, "redacted")):
