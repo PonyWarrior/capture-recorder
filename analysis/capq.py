@@ -10,7 +10,7 @@
 <session>: capture-YYYYMMDD-HHMMSS, YYYYMMDD-HHMMSS, or a path to its first .jsonl. t is seconds since the recorder's
 t0 (as capture_decode.py); zones are numbered as the session summary's zone index; "video" is the OBS recording time
 (from the session's .summary.json). A zone's part is the part number in the file name (the summary counts the parts
-found, so the two differ after a missing part). The whole session is held in memory (about the size of its files).
+found, so the two differ after a missing part, or a part file capq skips: part 0 or 1, the same number twice). The whole session is held in memory (about the size of its files).
 
 Paths (options, else capq.local.json next to this file, paths in it relative to this folder, else the defaults):
   --logs DIR        the recorder's logs folder (default ../logs)
@@ -93,6 +93,8 @@ def configure(args):
     for k in ("client_db", "game_files"):
         if CFG[k] and not os.path.exists(CFG[k]):
             print(f"capq: --{k.replace('_', '-')} {CFG[k]} not found, names off", file=sys.stderr); CFG[k] = None
+    for k in ("logs", "cache"):
+        if not CFG[k]: raise SystemExit(f"capq: --{k} needs a folder")
 
 
 def murmur2(data, seed=0):
@@ -223,9 +225,10 @@ class Session:
         ext = next((e for e in (ext, '.jsonl') if os.path.exists(base + e)), ext)   # a part's case may differ
         if not os.path.exists(base + ext): raise SystemExit(f"no {base}{ext}")
         # as scrub_capture.session_parts, but the name's case as the file system matches it (Windows, macOS: CAP.jsonl
-        # finds cap-part2.jsonl) and any case of .jsonl
-        ci = os.path.exists(os.path.join(self.logs, os.path.basename(base + ext).swapcase()))
-        rx = re.compile(re.escape(self.name) + r'-part([0-9]+)\.(?i:jsonl)', re.ASCII | (re.I if ci else 0))
+        # finds cap-part2.jsonl, and any case of .jsonl there)
+        swapped = os.path.join(self.logs, os.path.basename(base + ext).swapcase())
+        ci = os.path.exists(swapped) and os.path.samefile(swapped, base + ext)
+        rx = re.compile(re.escape(self.name + '-part') + r'([0-9]+)' + re.escape(ext), re.ASCII | (re.I if ci else 0))   # suffix as session_parts' glob
         more = {}
         for f in sorted(os.listdir(self.logs), key=lambda f: (len(f), f)):   # -part3 before -part03
             if not (m := rx.fullmatch(f)): continue
@@ -284,7 +287,7 @@ def load(parts):
                         b = bytes.fromhex(r['hex'])
                         mid = int.from_bytes(b[:2], 'big') if len(b) >= 2 else -1
                         cn, d = r.get('conn'), r.get('dir')
-                        if d == 'C2S' and type(cn) is int and cn not in kind:   # also from a record dropped below
+                        if d == 'C2S' and not isinstance(cn, (list, dict)) and cn not in kind:   # also from a record dropped below
                             kind[cn] = OPENERS.get(mid) if r.get('framed') == ('send' if mid == 0x000f else 'flush') else None
                         seq, t = r['seq'], r['t']
                         if not (type(seq) is int and type(cn) is int and type(t) in (int, float) and d in ('S2C', 'C2S')
@@ -338,7 +341,7 @@ def zones(recs, ar):
         elif not s2c and mid == 0x000f:   # a new instance opener: no zone until its 0x001d
             cur.pop(cn, None)
         if e := cur.get(cn):
-            e.update(last=t, to=(part, seq)); e['n'] += 1
+            e.update(last=max(e.get('last', t), t), to=(part, seq)); e['n'] += 1   # t is not ordered
     return sorted(out, key=lambda e: e['first'])
 
 
@@ -426,7 +429,7 @@ def main(argv):
             last[cn] = t
             if not nz and ((s2c and mid == 0x001d) or (not s2c and mid == 0x000f)):   # as zones()   # the zone ends: so does what is still in it
                 for k in [k for k in live if k[0] == cn]:
-                    v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], t, v[2], v[3], 'zone end']))
+                    v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], max(v[0], t), v[2], v[3], 'zone end']))
             if s2c and mid == 0x02cb and len(b) >= 16:
                 eid, typ = create(b)
                 if (v := live.get((cn, eid))) is not None:   # id reused: the earlier object is gone by now
@@ -439,7 +442,7 @@ def main(argv):
         for k in list(live):   # what is left when its zone ends (or the game moved on to a later zone) ends with it
             z = end if zone is not None else last[k[0]] if any(x['first'] > last[k[0]] for x in Z) else None
             if z is not None:
-                v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], z, v[2], v[3], 'zone end']))
+                v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], max(v[0], z), v[2], v[3], 'zone end']))
         for (cn, eid), (a, z, n, seq, why) in sorted(done + list(live.items()), key=lambda x: (x[1][0], x[1][3])):
             if flt.lower() in n.lower():
                 to = 'alive' if z is None else f"{z:9.3f} ({z - a:7.3f} s){' ' + why if why else ''}"
@@ -470,4 +473,7 @@ def main(argv):
 
 
 if __name__ == '__main__':
-    sys.exit(main(sys.argv[1:]))
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except BrokenPipeError:   # the reader stopped early (| more, | head): no traceback
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno()); sys.exit(1)

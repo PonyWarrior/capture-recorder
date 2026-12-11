@@ -423,6 +423,29 @@ class Session(unittest.TestCase):
         self.assertIn("ignored", err.getvalue())
         with open(local, "w", encoding="utf-8-sig") as f: f.write('{"cache": "c2"}')   # PowerShell 5 writes a BOM
         capq.configure([]); self.assertEqual(capq.CFG["cache"], os.path.normpath(os.path.join(capq.HERE, "c2")))
+        for k in ("--logs", "--cache"):   # an empty folder option is no folder
+            with self.assertRaises(SystemExit):
+                capq.configure([k, ""])
+
+    def test_unordered_t_and_float_conn(self):
+        logs = self.args[1]
+        S, C = "S2C", "C2S"
+        with open(os.path.join(logs, "capture-20000101-000000-part3.jsonl"), "w", encoding="utf-8") as f:
+            for seq, (cn, t, d_, b, fr) in enumerate([
+                    (5.0, 9000, C, msg(0x0002, b'\0'), "flush"),   # conn 5.0 opens a login: conn 5 is one
+                    (5, 9100, S, area_msg(5, 0x1234, 0), None),
+                    (6, 9000, S, area_msg(6, 0x5678, 81), None), (6, 9500, S, create_msg(0x10, 1, 0, 0), None),
+                    (6, 9200, S, msg(0x02c7, b''), None),   # t goes back
+                    (7, 9600, S, area_msg(7, 0x1234, 81), None)], 7):
+                f.write(json.dumps({"seq": seq, "t": t, "dir": d_, "conn": cn, "len": len(b), "hex": b.hex(),
+                                    **({"framed": fr} if fr else {})}) + "\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            out = self.run_cli("zones")
+            self.assertNotIn("conn   5", out)
+            z6 = next(x for x in out.splitlines() if "conn   6" in x)
+            self.assertIn("-    9.500", z6)   # the largest t, not the last record's
+            ent = self.run_cli("ents", "--conn", "6")
+        self.assertIn("(  0.000 s) zone end", ent)   # never a negative lifetime
 
     def test_names_damaged_sources(self):
         c = sqlite3.connect(self.dbp)   # a table that can't be read (say, a virtual table's module is missing), then T
