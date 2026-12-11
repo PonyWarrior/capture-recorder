@@ -32,14 +32,13 @@ def ci(b, i):
 def wstr(b, i):
     """Compact wide string at b[i] -> (text, next index): u16 code-point count, then per code point one byte (< 0x80),
     0x80 + UTF-16LE unit or 0xC0 + u32 LE. The same layout as scrub_capture.wstr (capture_summary.area uses that one);
-    a code point past U+10FFFF is not text: ValueError."""
+    a value past U+10FFFF is not a character and reads as U+FFFD (the string's length, so what follows, stays right)."""
     n = struct.unpack_from('>H', b, i)[0]; i += 2; s = []
     for _ in range(n):
         c = b[i]; w = 1 if c < 0x80 else 3 if c == 0x80 else 5 if c == 0xc0 else 0
         if not w or i + w > len(b): raise ValueError("wide string does not fit")
         v = c if w == 1 else int.from_bytes(b[i + 1:i + w], 'little')
-        if v > 0x10ffff: raise ValueError("wide string: not a code point")
-        s.append(chr(v)); i += w
+        s.append(chr(v) if v <= 0x10ffff else '\ufffd'); i += w
     return ''.join(s), i
 
 

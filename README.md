@@ -235,8 +235,8 @@ zones cover the kept records only.
 
 ## Analysing a session (analysis\)
 
-`capq.py` loads every part of a session once (cached under `analysis\cache\`, git-ignored: it holds the capture's
-bytes, keep it as private as the logs) and answers the questions you otherwise script again for each capture:
+`capq.py` loads every part of a session once (cached under `analysis\cache\` once the session is stopped and has its
+`.summary.json`; git-ignored: it holds the capture's bytes, keep it as private as the logs) and answers the questions you otherwise script again for each capture:
 
     python -I analysis\capq.py 20250101-120000 zones                   zone visits, area, level, video time
     python -I analysis\capq.py 20250101-120000 ents Breach --zone 8    objects created in zone 8: lifetime and name
@@ -253,7 +253,8 @@ Names need the game's data, which this repository does not ship: `--client-db` t
 tables (WorldAreas for area names and levels, MonsterVarieties and any table holding `Metadata/` paths for object
 names, which are MurmurHash2 of the path, `<variety>@<level>` for monsters) and `--game-files` a zip of the
 `.ot`/`.ao` files. Without them areas and objects show as hashes. `--logs` points at another logs folder (default
-`logs\`), `--cache` at another cache folder, and `--conn N` picks a connection instead of a `--zone`. The path options
+`logs\`), `--cache` at another cache folder, and `--conn N` picks a connection instead of a `--zone` (`zones` takes
+neither). The path options
 can also live in a git-ignored `analysis\capq.local.json`, keys with underscores and paths relative to `analysis\`,
 e.g. `{"logs": "../logs", "client_db": "../data/client.db"}`. The caches are rebuilt when the logs or the data files
 change.

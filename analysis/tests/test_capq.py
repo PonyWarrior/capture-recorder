@@ -286,20 +286,32 @@ class Session(unittest.TestCase):
             for seq, (cn, t, d_, b, fr) in enumerate(recs, 7):
                 f.write(json.dumps({"seq": seq, "t": t * 1000, "dir": d_, "conn": cn, "len": len(b), "hex": b.hex(),
                                     **({"framed": fr} if fr else {})}) + "\n")
-        out = self.run_cli("zones").splitlines()[1:]
+            # conn 20: a login whose first record has no t (dropped, but it still makes conn 20 a login);
+            # conn 21: a league code point past U+10FFFF: still a zone with its level
+            far = area_msg(21, 0x5678, 77, "a").replace(b"\x00\x01a", b"\x00\x01\xc0\xff\xff\xff\xff", 1)
+            for seq, (cn, t, d_, b, fr) in enumerate([(20, None, C, msg(0x0002, b'\0'), "flush"), (20, 20000, C, msg(0x0003, b''), "flush"),
+                                                     (20, 21000, S, area_msg(20, 0x1234, 5), None), (21, 22000, S, far, None)], 19):
+                f.write(json.dumps({"seq": seq, "t": t, "dir": d_, "conn": cn, "len": len(b), "hex": b.hex(),
+                                    **({"framed": fr} if fr else {})}) + "\n")
+        with contextlib.redirect_stderr(io.StringIO()):
+            out = self.run_cli("zones").splitlines()[1:]
         got = [(int(x.split()[2]), x.split(" area ")[1][:6]) for x in out]
-        self.assertEqual(got, [(2, "0x1234"), (3, "0x5678"), (5, "0x1234"), (5, "0x5678"), (5, "0x5678"), (8, "0x1234"), (9, "0x5678")])
-        self.assertIn("lvl ? msgs 1", out[4])
-        out = self.run_cli("ents", "--zone", "3").splitlines()
-        self.assertEqual(len(out), 1); self.assertIn("(  1.000 s) zone end", out[0])
-        self.assertEqual(len(self.run_cli("ids", "--zone", "4").splitlines()), 2)   # its 0x001d and create only
-        self.assertIn("zone end", self.run_cli("ents", "--zone", "6"))   # conn 8 went quiet, a later zone started
+        self.assertEqual(got, [(2, "0x1234"), (3, "0x5678"), (5, "0x1234"), (5, "0x5678"), (5, "0x5678"), (8, "0x1234"), (9, "0x5678"), (21, "0x5678")])
+        self.assertIn("lvl ? msgs 1", out[4]); self.assertIn("lvl 77", out[7])
+        with contextlib.redirect_stderr(io.StringIO()):   # without --zone: conn 5 went quiet before conn 8's zone
+            self.assertTrue(all("zone end" in x for x in self.run_cli("ents", "--conn", "5").splitlines()))
+        with contextlib.redirect_stderr(io.StringIO()):
+            out = self.run_cli("ents", "--zone", "3").splitlines()
+            self.assertEqual(len(out), 1); self.assertIn("(  1.000 s) zone end", out[0])
+            self.assertEqual(len(self.run_cli("ids", "--zone", "4").splitlines()), 2)   # its 0x001d and create only
+            self.assertIn("zone end", self.run_cli("ents", "--zone", "6"))   # conn 8 went quiet, a later zone started
         up = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         sys.path[:0] = [up, os.path.join(up, "capture-recorder")]
         import capture_summary
         with contextlib.redirect_stdout(io.StringIO()):
             sm = capture_summary.summarize(os.path.join(logs, "capture-20000101-000000.jsonl"))
         self.assertEqual([(z["conn"], z.get("area_hash")) for z in sm["zones"]], [(c, f"0x{h[2:]}") for c, h in got])
+        self.assertEqual(sm["zones"][-1]["level"], 77)
 
     def test_odd_inputs(self):
         logs = self.args[1]
@@ -329,7 +341,18 @@ class Session(unittest.TestCase):
         with unittest.mock.patch.object(capq.sys, "stdout", cp), unittest.mock.patch.object(capq, "areas", lambda: {0x1234: ("T", "Caf\u00e9\u4e2d", 1)}):
             self.assertEqual(capq.main(["20000101-000000", "zones", *self.args]), 0)
         cp.flush(); self.assertIn(b"Caf\xe9\\u4e2d", cp.buffer.getvalue())
+        with self.assertRaises(SystemExit):
+            capq.main(["20000101-000000", "zones", "--zone", "1", *self.args])
+        with unittest.mock.patch.object(capq, "read_json", side_effect=json.JSONDecodeError("trailing comma", "{,}", 1)), \
+                contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIn("0x02cb", self.run_cli("ids"))
+        self.assertIn("messages-3.30.json unreadable", err.getvalue())
+        with open(os.path.join(logs, "capture-20000101-000000.summary.json"), "w", encoding="utf-8") as f: f.write("[" * 100000)
         local = os.path.join(self.tmp.name, "capq.local.json"); capq.LOCAL = local
+        with open(local, "w", encoding="utf-8") as f: f.write("[" * 100000)
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIn("video offset None", self.run_cli("zones"))
+        self.assertIn("ignored", err.getvalue())
         with open(local, "w", encoding="utf-8-sig") as f: f.write('{"cache": "c2"}')   # PowerShell 5 writes a BOM
         capq.configure([]); self.assertEqual(capq.CFG["cache"], os.path.normpath(os.path.join(capq.HERE, "c2")))
 
@@ -351,10 +374,11 @@ class Session(unittest.TestCase):
         self.assertIn("table 'A' skipped", err.getvalue())
         self.assertIn(capq.H("Metadata/T/Thing"), n); self.assertIn(capq.H(MONSTER + "@5"), n)
         zp = os.path.join(self.tmp.name, "game.zip")
-        with zipfile.ZipFile(zp, "w") as z: z.writestr("A.OT", "Metadata/Zip/Upper")
+        with zipfile.ZipFile(zp, "w") as z: z.writestr("A.OT", "Metadata/Zip/Upper Metadata/Zip/Ref.OT")
         with open(zp, "rb") as f: data = bytearray(f.read())
         capq.configure(["--cache", self.cache, "--game-files", zp])
-        self.assertEqual(capq.names().get(capq.H("Metadata/Zip/Upper")), "Metadata/Zip/Upper")   # upper-case extension
+        n = capq.names(); self.assertEqual(n.get(capq.H("Metadata/Zip/Upper")), "Metadata/Zip/Upper")   # upper-case extension
+        self.assertEqual(n.get(capq.H("Metadata/Zip/Ref")), "Metadata/Zip/Ref")   # and a reference with one
         for i in (7, data.find(b"PK\x01\x02") + 9):   # flag 0x800 (UTF-8 name) in both headers, then a bad name
             data[i] |= 0x08
         data = bytes(data).replace(b"A.OT", b"\x90.OT")
@@ -364,6 +388,16 @@ class Session(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             self.assertEqual(capq.names(), {})
         self.assertIn("no names from --game-files", err.getvalue())
+
+    def test_areas(self):
+        c = sqlite3.connect(self.dbp)
+        c.executemany("insert into WorldAreas values (?,?,?,?)", [("SynthTwin", "Twin", 50, 0x1234), ("Txt", "Text hash", 9, "4660x"),
+                                                                ("Txt2", "Text hash 2", 9, "17185")])
+        c.commit(); c.close()
+        capq.configure(["--cache", self.cache, "--client-db", self.dbp])
+        a = capq.areas()
+        self.assertEqual(a[0x1234], ("SynthTown | SynthTwin", "Synthetic Town | Twin", 40))
+        self.assertEqual(a[0x4321][0], "Txt2"); self.assertEqual(len(a), 3)
 
     def test_cache_tmp_removed(self):
         with unittest.mock.patch.object(capq.marshal, "dump", side_effect=ValueError("unmarshallable")), \
@@ -382,9 +416,14 @@ class Session(unittest.TestCase):
         with open(os.path.join(other, "capture-20000101-000000.jsonl"), "w", encoding="utf-8") as f:
             f.write(json.dumps({"seq": 0, "t": 0, "dir": "S2C", "conn": 1, "len": len(b), "hex": b.hex()}) + "\n")
         self.args[1] = other
-        self.assertIn("1 part(s), 1 records", self.run_cli("zones"))
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertIn("1 part(s), 1 records", self.run_cli("zones"))
+        self.assertIn("not cached", err.getvalue())   # no .summary.json: maybe still recording, the parts not final
+        self.assertIsNone(capq.read_cache(os.path.join(self.cache, "capture-20000101-000000.bin"),
+                                          capq.inputs([os.path.join(other, "capture-20000101-000000.jsonl")])))
         with open(os.path.join(self.cache, "capture-20000101-000000.bin"), "wb") as f: f.write(b'\x01garbage')
-        self.assertIn("1 part(s), 1 records", self.run_cli("zones"))   # a broken cache is rebuilt
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIn("1 part(s), 1 records", self.run_cli("zones"))   # a broken cache is rebuilt
         self.args[1] = os.path.join(self.tmp.name, "logs")   # a part added to a cached session is read
         with open(os.path.join(self.args[1], "capture-20000101-000000-part3.jsonl"), "w", encoding="utf-8") as f:
             f.write(json.dumps({"seq": 7, "t": 6000, "dir": "S2C", "conn": 3, "len": 2, "hex": "02c7"}) + "\n")

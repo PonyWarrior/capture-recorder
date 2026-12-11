@@ -5,11 +5,12 @@
     python -I capq.py <session> win <t_from> <t_to> [--all]             window dump, noise ids folded into counts
     python -I capq.py <session> ids [--zone N]                          message counts per id with known names
     python -I capq.py <session> find <hexid> [--head 48] [--dec]        every message of one id (--dec: decoded fields)
-  every command also takes --zone N (Nth zone of `zones`: its connection from its area info to the next one or the
-  next C2S 0x000f) or --conn N, and the path options below.
+  every command but zones also takes --zone N (Nth zone of `zones`: its connection from its area info to the next
+  one or the next C2S 0x000f) or --conn N; every command takes the path options below.
 <session>: capture-YYYYMMDD-HHMMSS, YYYYMMDD-HHMMSS, or a path to its first .jsonl. t is seconds since the recorder's
 t0 (as capture_decode.py); zones are numbered as the session summary's zone index; "video" is the OBS recording time
-(from the session's .summary.json).
+(from the session's .summary.json). A zone's part is the part number in the file name (the summary counts the parts
+found, so the two differ after a missing part). The whole session is held in memory (about the size of its files).
 
 Paths (options, else capq.local.json next to this file, paths in it relative to this folder, else the defaults):
   --logs DIR        the recorder's logs folder (default ../logs)
@@ -80,7 +81,7 @@ def configure(args):
     local = {}
     if os.path.exists(LOCAL):
         try: local = read_json(LOCAL)
-        except (OSError, ValueError) as e: print(f"capq: {LOCAL} ignored ({e})", file=sys.stderr)
+        except (OSError, ValueError, RecursionError) as e: print(f"capq: {LOCAL} ignored ({e})", file=sys.stderr)
     for k, v in (local.items() if isinstance(local, dict) else ()):
         if k not in DEFAULTS or not isinstance(v, (str, type(None))):
             print(f"capq: capq.local.json: {k!r} ignored (known: {', '.join(DEFAULTS)}; a path or null)", file=sys.stderr)
@@ -139,7 +140,7 @@ def names():
         except (OSError, EOFError, ValueError, zipfile.BadZipFile, zlib.error, RuntimeError, NotImplementedError) as e:
             # ValueError: a damaged UTF-8 entry name; RuntimeError: encrypted; NotImplementedError: compression
             print(f"capq: no names from --game-files ({e})", file=sys.stderr); ok = False
-        paths |= {p.rsplit('.', 1)[0] for p in paths if p.endswith(('.ot', '.ao', '.otc', '.aoc'))}
+        paths |= {p.rsplit('.', 1)[0] for p in paths if p.lower().endswith(('.ot', '.ao', '.otc', '.aoc'))}
         if c:
             try:   # monsters are created as "<variety>@<level>"
                 paths |= {f'{i}@{lv}' for (i,) in c.execute('select Id from MonsterVarieties')
@@ -180,7 +181,9 @@ def _zip_paths(rx, paths):
 
 def knowledge():
     """messages-3.30.json: "S2C 0xNNNN" -> {name, noise, ...}; entries that are not objects are skipped."""
-    k = read_json(os.path.join(HERE, "messages-3.30.json"))
+    try: k = read_json(os.path.join(HERE, "messages-3.30.json"))
+    except (OSError, ValueError, RecursionError) as e:   # a hand edit gone wrong (a trailing comma)
+        print(f"capq: messages-3.30.json unreadable ({e}), no message names", file=sys.stderr); return {}
     if not isinstance(k, dict):
         print("capq: messages-3.30.json is not an object, no message names", file=sys.stderr); return {}
     k.pop('_about', None)
@@ -190,12 +193,17 @@ def knowledge():
 
 
 def areas():
-    """WorldAreas.HASH16 -> (Id, Name, AreaLevel)."""
+    """WorldAreas.HASH16 -> (Id, Name, AreaLevel); two areas with one hash show both ("a | b", level of the first)."""
+    out = {}
     with db() as c:
         try:
-            return {h: (i, n, lv) for i, n, lv, h in c.execute('select Id, Name, AreaLevel, HASH16 from WorldAreas')} if c else {}
+            for i, n, lv, h in (c.execute('select Id, Name, AreaLevel, HASH16 from WorldAreas order by Id') if c else ()):
+                try: h = int(h)   # an export may store it as text
+                except (TypeError, ValueError): continue
+                out[h] = (f"{out[h][0]} | {i}", f"{out[h][1]} | {n}", out[h][2]) if h in out else (i, n, lv)
         except sqlite3.Error as e:
             print(f"capq: no area names ({e})", file=sys.stderr); return {}
+    return out
 
 
 class Session:
@@ -205,12 +213,12 @@ class Session:
         else:
             if re.search(r"[/\\]|\.\.", name): raise SystemExit(f"session {name!r}: a name, or a path to its .jsonl")
             self.logs = CFG['logs']
-        if m := re.fullmatch(r'(.+)-part[0-9]+', name):   # a later part: load its whole session
+        if m := re.fullmatch(r'(.+)-part\d+', name):   # a later part: load its whole session
             print(f"capq: {name} is a part of {m[1]}: loading the whole session", file=sys.stderr); name = m[1]
         self.name = name if name.startswith('capture-') else 'capture-' + name
         base = os.path.join(self.logs, self.name)
         if not os.path.exists(base + '.jsonl'): raise SystemExit(f"no {base}.jsonl")
-        rx = re.compile(re.escape(self.name) + r'-part([0-9]+)\.jsonl')   # as scrub_capture.session_parts
+        rx = re.compile(re.escape(self.name) + r'-part(\d+)\.jsonl')   # as scrub_capture.session_parts
         more = dict(sorted((int(m[1]), os.path.join(self.logs, f)) for f in os.listdir(self.logs) if (m := rx.fullmatch(f))))
         more.pop(1, None)   # part 1 is the .jsonl without a number
         self.parts = [(1, base + '.jsonl')] + sorted(more.items())   # (part number as recorded, path)
@@ -218,6 +226,10 @@ class Session:
         gaps = [f"{a + 1}" if b - a == 2 else f"{a + 1}-{b - 1}" for (a, _), (b, _) in zip(self.parts, self.parts[1:]) if b - a > 1]
         if gaps: print(f"capq: {self.name}: part(s) {', '.join(gaps[:10])}{' ...' if len(gaps) > 10 else ''} missing", file=sys.stderr)
         self.off = video_offset(base)
+        self.done = os.path.exists(base + '.summary.json')   # written at S: the recording and its last scrub are over
+        size = sum(max(s, 0) for _, s, _ in inputs(self.files))
+        if size > 2 << 30:
+            print(f"capq: {size / (1 << 30):.1f} GB of records: loading them needs about as much memory", file=sys.stderr)
         self.recs = self._load()
 
     def _load(self):
@@ -225,7 +237,9 @@ class Session:
         out = read_cache(pk, src)
         if out is None:
             out, complete = load(self.parts)
-            if complete: write_cache(pk, src, out)   # not with a part missing: it may be back next time
+            if complete and self.done: write_cache(pk, src, out)   # not with a part missing: it may be back next time
+            elif complete:   # still recording: the parts get their final scrub at S, the cache would keep the names
+                print(f"capq: {self.name} has no .summary.json yet (still recording?): not cached", file=sys.stderr)
         return out
 
     def vt(self, t):
@@ -254,13 +268,14 @@ def load(parts):
                         if not isinstance(r, dict): raise TypeError
                         if 'hex' not in r: continue
                         b = bytes.fromhex(r['hex'])
-                        seq, t, cn, d = r['seq'], r['t'], r['conn'], r['dir']
+                        mid = int.from_bytes(b[:2], 'big') if len(b) >= 2 else -1
+                        cn, d = r.get('conn'), r.get('dir')
+                        if d == 'C2S' and type(cn) is int and cn not in kind:   # also from a record dropped below
+                            kind[cn] = OPENERS.get(mid) if r.get('framed') == ('send' if mid == 0x000f else 'flush') else None
+                        seq, t = r['seq'], r['t']
                         if not (type(seq) is int and type(cn) is int and type(t) in (int, float) and d in ('S2C', 'C2S')
                                 and abs(t) < 1e15 and math.isfinite(t)):   # not bool, null, NaN or a huge number
                             raise TypeError
-                        mid = int.from_bytes(b[:2], 'big') if len(b) >= 2 else -1
-                        if d == 'C2S' and cn not in kind:
-                            kind[cn] = OPENERS.get(mid) if r.get('framed') == ('send' if mid == 0x000f else 'flush') else None
                         out.append((part, seq, t / 1000, d == 'S2C', cn, mid, b, kind.get(cn) == 'login' or type(t) is not int))
                     except (ValueError, KeyError, TypeError, OverflowError, RecursionError): bad += 1
         except OSError as e:
@@ -277,7 +292,7 @@ def video_offset(base):
         rs = next(o['record_start'] for o in sm.get('obs', []) if o.get('obs') == 'start' and o.get('record_start'))
         p = lambda s: datetime.datetime.fromisoformat(s.replace('Z', '+00:00'))
         return (p(sm['recorder']['t0']) - p(rs)).total_seconds()
-    except (OSError, StopIteration, KeyError, ValueError, AttributeError, TypeError):
+    except (OSError, StopIteration, KeyError, ValueError, AttributeError, TypeError, RecursionError):
         return None
 
 
@@ -355,6 +370,7 @@ def main(argv):
     head = opt(argv, '--head', 48, int); dec = flag(argv, '--dec'); allm = flag(argv, '--all')
     if head < 0: raise SystemExit("--head: 0 or more")
     if zone is not None and conn is not None: raise SystemExit("--zone or --conn, not both")
+    if argv[1:2] == ['zones'] and (zone is not None or conn is not None): raise SystemExit("zones lists every zone: no --zone or --conn")
     if len(argv) < 2 or argv[1] not in USAGE or not USAGE[argv[1]][0] <= len(argv) - 2 <= USAGE[argv[1]][1]:
         print(__doc__); return 2
     cmd, args = argv[1], argv[2:]
@@ -385,8 +401,9 @@ def main(argv):
             print(f"{i:3} conn {e['conn']:3} part {e['part']} t {e['first']:9.3f}-{e['last']:9.3f} video {S.vt(e['first'])} "
                   f"area {area} {e['aname'][0]} ({e['aname'][1]}) lvl {lv} msgs {e['n']}")
     elif cmd == 'ents':
-        flt = args[0] if args else ''; N = names(); live, done = {}, []
+        flt = args[0] if args else ''; N = names(); live, done, last = {}, [], {}
         for part, seq, t, s2c, cn, mid, b, _ in sel:
+            last[cn] = t
             if (s2c and mid == 0x001d) or (not s2c and mid == 0x000f):   # the zone ends: so does what is still in it
                 for k in [k for k in live if k[0] == cn]:
                     v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], t, v[2], v[3], 'zone end']))
@@ -399,9 +416,10 @@ def main(argv):
                 k = (cn, decoders.oid(b))
                 if k in live and live[k][1] is None: live[k][1] = t
         end = e.get('end', e['last'] if any(x['first'] > e['last'] for x in Z) else None) if zone is not None else None
-        if end is not None:   # --zone: what is left when the zone ends (or the game moved on) ends with it
-            for k in list(live):
-                v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], end, v[2], v[3], 'zone end']))
+        for k in list(live):   # what is left when its zone ends (or the game moved on to a later zone) ends with it
+            z = end if zone is not None else last[k[0]] if any(x['first'] > last[k[0]] for x in Z) else None
+            if z is not None:
+                v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], z, v[2], v[3], 'zone end']))
         for (cn, eid), (a, z, n, seq, why) in sorted(done + list(live.items()), key=lambda x: (x[1][0], x[1][3])):
             if flt.lower() in n.lower():
                 to = 'alive' if z is None else f"{z:9.3f} ({z - a:7.3f} s){' ' + why if why else ''}"

@@ -175,6 +175,7 @@ Then check the file and run the tests:
 ```
 python tests\check_verified_versions.py
 python tests\test_capture_tools.py
+python analysis\tests\test_capq.py
 python client_version.py "<path>\PathOfExileSteam.exe"
 ```
 
@@ -216,7 +217,7 @@ friend name, or a path on your machine.
 3. **The hooks.** `python capture_sigs.py` on that exe gives the same output as in the description.
 4. **The code and the entry agree.** `redacted` and `scrubbed` match `REDACT` in `frida/record-all.js` and `LAYOUTS`,
    `CHAR_LIST_IDS` and `ZEROED` in `scrub_capture.py`. A moved id comes with a test that has the new layout.
-5. **The tests pass**: `python tests\test_capture_tools.py`.
+5. **The tests pass**: `python tests\test_capture_tools.py` and `python analysis\tests\test_capq.py`.
 6. **The checks in the description are complete**: one block per part, every line OK, the first line names the new
    version, the chat count is at least 1, the name search found nothing, nothing private is pasted.
 7. **When the code changed**, the reviewer records their own short test session on the PR's branch and runs step 4
