@@ -199,7 +199,8 @@ def knowledge():
 
 def areas():
     """WorldAreas.HASH16 -> (Id, Name, AreaLevel); two areas with one hash show both ("a | b", level of the first).
-    A text with control characters (ESC, BEL: a damaged or crafted export) is shown as its repr, not sent to the terminal."""
+    A text with control characters (ESC, BEL: a damaged or crafted export) is shown as its repr, not sent to the terminal;
+    a level that is not an integer is None (shown as ?)."""
     out = {}
     safe = lambda s: repr(s) if isinstance(s, str) and not s.isprintable() else s
     with db() as c:
@@ -209,7 +210,7 @@ def areas():
                 try: h = int(h)   # an export may store it as text
                 except (TypeError, ValueError, OverflowError): continue
                 if not 0 <= h <= 0xffff: continue
-                i, n = safe(i), safe(n)
+                i, n, lv = safe(i), safe(n), lv if type(lv) is int else None   # a level is a number: else unknown (?)
                 out[h] = (f"{out[h][0]} | {i}", f"{out[h][1]} | {n}", out[h][2]) if h in out else (i, n, lv)
         except sqlite3.Error as e:
             print(f"capq: no area names ({e})", file=sys.stderr); return {}

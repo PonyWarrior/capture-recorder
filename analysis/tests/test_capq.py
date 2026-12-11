@@ -524,12 +524,13 @@ class Session(unittest.TestCase):
         c.executemany("insert into WorldAreas values (?,?,?,?)", [("SynthTwin", "Twin", 50, 0x1234), ("Txt", "Text hash", 9, "4660x"),
                                                                 ("Txt2", "Text hash 2", 9, "17185"), ("Inf", "Inf", 1, float("inf")),
                                                                 ("Frac", "Frac", 1, 4660.9), ("Big", "Big", 1, 1 << 20),
-                                                                ("Esc\x07", "Red\x1b[31m", 1, 0x42)])
+                                                                ("Esc\x07", "Red\x1b[31m", 1, 0x42), ("Lv", "Lv", "\x1b[32m9", 0x43)])
         c.commit(); c.close()
         capq.configure(["--cache", self.cache, "--client-db", self.dbp])
         a = capq.areas()
         self.assertEqual(a[0x1234], ("SynthTown | SynthTwin", "Synthetic Town | Twin", 40))
-        self.assertEqual(a[0x4321][0], "Txt2"); self.assertEqual(len(a), 4)
+        self.assertEqual(a[0x4321][0], "Txt2"); self.assertEqual(len(a), 5)
+        self.assertIsNone(a[0x43][2])   # a text level: unknown, not printed
         self.assertEqual(a[0x42][:2], ("'Esc\\x07'", "'Red\\x1b[31m'"))   # no control character reaches the terminal
 
     def test_cache_tmp_removed(self):
