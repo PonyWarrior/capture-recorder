@@ -8,8 +8,8 @@ hold, a secret or identifiable information: delete the files, or run scrub_captu
 information) or UNVERIFIED (the header's client build is newer than every build in verified-versions.json and not
 listed, has no link time, or the header can't be read; a capture without a header is from before the version
 check, so from a past build: OK).
-Exit code: 0 all OK, 2 something still missing, 1 a LEAK, 3 UNVERIFIED (and no LEAK), 4 verified-versions.json
-can't be read (nothing checked).
+NOLIST: verified-versions.json can't be read, so the client build can't be checked (the other checks still run).
+Exit code: 0 all OK, 2 something still missing, 1 a LEAK, 4 NOLIST (and no LEAK), 3 UNVERIFIED (and neither).
 """
 import copy
 import json
@@ -172,7 +172,10 @@ def client(build):
     for it). No header: a capture from before the version check, so a past build."""
     if build is None:
         return "OK", "no client build in the capture header (recorded before the version check: a past build)"
-    entries = client_version.load()
+    try:
+        entries = client_version.load()
+    except client_version.BadList as exc:   # the leak checks don't need the list: they still run
+        return "NOLIST", f"{exc}: the client build can't be checked; get a fresh copy of the recorder"
     try:
         e = client_version.verify(build, entries)
     except client_version.NotVerified:
@@ -184,20 +187,19 @@ def client(build):
     return "OK", f"client build verified: {e['game_version']} ({client_version.describe(build)})"
 
 
-STATUSES = ["OK", "LEAK", "WAIT", "UNVERIFIED"]   # by status() code
+STATUSES = ["OK", "LEAK", "WAIT", "UNVERIFIED", "NOLIST"]   # by status() code
 
 
 def status(res):
     statuses = {s for s, _ in res}
-    return 1 if "LEAK" in statuses else 3 if "UNVERIFIED" in statuses else 2 if "WAIT" in statuses else 0
+    for code in (1, 4, 3, 2):   # LEAK first: the leak checks run even without verified-versions.json
+        if STATUSES[code] in statuses:
+            return code
+    return 0
 
 
 def main():
-    try:
-        res = check_path(sys.argv[1])
-    except client_version.BadList as exc:
-        print(f"{exc}: the capture can't be checked", file=sys.stderr)
-        return 4
+    res = check_path(sys.argv[1])
     for st, text in res:
         print(f"{st:4}  {text}")
     return status(res)

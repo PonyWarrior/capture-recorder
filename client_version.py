@@ -6,7 +6,7 @@
 
 Exit codes (record.ps1 relies on them): 0 verified (or, with --find, the exe was found), 1 not verified,
 2 the exe or install can't be found or read, 4 verified-versions.json can't be read or is malformed (BadList; run.py
-and check_capture.py exit 4 for it too).
+exits 4 for it too, check_capture.py reports NOLIST and still runs the leak checks).
 
 Which install: the exe or install folder the user gives, else the game process running now, else the only install
 found (Steam libraryfolders.vdf + appmanifest, standalone). Several and no way to tell: exit 2, the user picks.
@@ -88,7 +88,7 @@ def load(path=None):
         if not isinstance(entries, list) or not all(isinstance(e, dict) and all(isinstance(e.get(k), str) and e[k]
                                                                                 for k in keys) for e in entries):
             raise ValueError(f"every entry of \"verified\" needs {', '.join(keys)}")
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
         raise BadList(f"{p.name}: {exc}") from None
     return entries
 
@@ -113,8 +113,9 @@ def link(b):
     return val if 0 < val <= 0xFFFFFFFF else None
 
 
-def valid(build):
-    return isinstance(build, dict) and isinstance(build.get("sha256"), str) and bool(build["sha256"])
+def valid(build):   # identify() always writes 64 hex digits: anything else is a damaged header
+    return isinstance(build, dict) and isinstance(build.get("sha256"), str) and bool(
+        re.fullmatch(r"[0-9a-fA-F]{64}", build["sha256"]))
 
 
 def newest(entries):

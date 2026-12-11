@@ -9,7 +9,7 @@ message counts per direction and per (connection kind, id), the zone changes (S2
 time, the OBS times (obs_sync.py), the scrub result and check_capture.py's result per part. Made from the scrubbed
 files only, then scrubbed of this PC's home folder and user name; once written, check_capture.py checks it with
 part 1 (a LEAK there makes the session's check LEAK, `summary_check` lists it).
-Prints the session text and exits with check_capture.py's worst code (1 LEAK, 3 UNVERIFIED, 2 WAIT, 0 OK).
+Prints the session text and exits with check_capture.py's worst code (1 LEAK, 4 NOLIST, 3 UNVERIFIED, 2 WAIT, 0 OK).
 """
 import argparse
 import collections
@@ -133,7 +133,7 @@ def summarize(first, exe=None, scrub=None):
         "parts": out_parts,
         "zone_changes": zones,
         "scrub": None if scrub is None else ("ok" if scrub == 0 else f"failed (exit {scrub})"),
-        # the worst part: LEAK, else UNVERIFIED, else WAIT (also: no part at all), else OK
+        # the worst part: LEAK, else NOLIST, else UNVERIFIED, else WAIT (also: no part at all), else OK
         "check": check_capture.status([(p["check"], "") for p in out_parts] or [("WAIT", "")]),
     }
     summary["check"] = check_capture.STATUSES[summary["check"]]
@@ -195,11 +195,7 @@ def main():
     ap.add_argument("--exe", help="the client exe that was recorded")
     ap.add_argument("--scrub", type=int, help="scrub_capture.py's exit code, to record")
     args = ap.parse_args()
-    try:
-        sm, text = write(args.capture, args.exe, args.scrub)
-    except check_capture.client_version.BadList as exc:   # as check_capture.py: nothing could be checked
-        print(f"{exc}: the capture can't be checked", file=sys.stderr)
-        return 4
+    sm, text = write(args.capture, args.exe, args.scrub)
     print(text, end="")
     return check_capture.status([(sm["check"], "")])
 

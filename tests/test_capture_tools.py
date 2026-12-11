@@ -855,18 +855,23 @@ class ClientVersion(unittest.TestCase):
             code, err = run(self.exe)
             self.assertEqual(code, 4, text)
             self.assertIn("verified-versions.json", err, text)
-        # the recorder and the checkers exit 4 with the reason too, never a traceback
+        # the checkers say NOLIST (exit 4) and still run the leak checks: a LEAK wins (exit 1)
         import capture_summary
         import run as run_py
-        cap = Path(self.dir.name) / "capture-b.jsonl"
-        write_jsonl(cap, [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True)])
-        for argv, main in ((["check_capture.py", cap], check_capture.main),
-                           (["capture_summary.py", cap], capture_summary.main)):
-            err = io.StringIO()
-            with unittest.mock.patch.object(sys, "argv", list(map(str, argv))), \
-                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
-                self.assertEqual(main(), 4, argv[0])
-            self.assertIn("verified-versions.json: ", err.getvalue(), argv[0])
+        ok = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True)]
+        for recs, code, line in ((ok, 4, "NOLIST verified-versions.json: "),
+                                 (ok + [rec(1, 1, "S2C", b"\x00\x16\xff")], 1, "LEAK ")):
+            d = Path(tempfile.mkdtemp(dir=self.dir.name))
+            cap = d / "capture-b.jsonl"
+            write_jsonl(cap, recs)
+            for argv, main in ((["check_capture.py", cap], check_capture.main),
+                               (["capture_summary.py", cap], capture_summary.main)):
+                out = io.StringIO()
+                with unittest.mock.patch.object(sys, "argv", list(map(str, argv))), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(main(), code, argv[0])
+                if argv[0] == "check_capture.py":
+                    self.assertIn(line, " ".join(out.getvalue().split()))
         err = io.StringIO()
         with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(err):
             run_py.gate(str(self.exe))
@@ -1065,6 +1070,8 @@ class ClientVersion(unittest.TestCase):
                  (VERIFIED_CLIENT | {"sha256": None, "link_time": "0x6af26d5e"}, 3,
                   "UNVERIFIED client build not verified (invalid build info)"),
                  (VERIFIED_CLIENT | {"sha256": "", "link_time": "0x6af26d5e"}, 3,
+                  "UNVERIFIED client build not verified (invalid build info)"),
+                 (VERIFIED_CLIENT | {"sha256": " ", "link_time": "0x6af26d5e"}, 3,
                   "UNVERIFIED client build not verified (invalid build info)")]
         for client, code, line in cases:
             write_jsonl(f, p1, client)
