@@ -438,6 +438,7 @@ class Session(unittest.TestCase):
                     (6, 9200, S, msg(0x02c7, b''), None),   # t goes back
                     (6, 9600, S, create_msg(0x11, 1, 0, 0), None), (6, 9300, S, msg(0x02cd, struct.pack('>I', 0x11)), None),   # removed "before"
                     (6, 9700, S, create_msg(0x12, 1, 0, 0), None), (6, 9400, S, create_msg(0x12, 1, 0, 0), None),   # replaced "before"
+                    (6, 9800.5, S, msg(0x02c7, b''), None), (6, 2 ** 53, S, msg(0x02c7, b''), None),   # damaged t: no zone end
                     (7, 9900, S, area_msg(7, 0x1234, 81), None)], 7):
                 f.write(json.dumps({"seq": seq, "t": t, "dir": d_, "conn": cn, "len": len(b), "hex": b.hex(),
                                     **({"framed": fr} if fr else {})}) + "\n")
@@ -472,6 +473,11 @@ class Session(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             sm = capture_summary.summarize(os.path.join(logs, s + ".jsonl"))
         self.assertEqual([z["conn"] for z in sm["zones"]], [int(x.split()[2]) for x in out.splitlines()[1:]])
+
+    def test_option_without_value(self):   # the next option is no value: "--logs --cache x" would read logs from "--cache"
+        with self.assertRaises(SystemExit) as e:
+            capq.main(["20000101-000000", "zones", "--logs", "--cache", self.cache])
+        self.assertIn("--logs needs a value", str(e.exception))
 
     def test_closed_pipe(self):   # the reader stops early (| more): no traceback, on Windows too (EINVAL there)
         p = subprocess.Popen([sys.executable, "-I", capq.__file__, "20000101-000000", "zones", *self.args],
@@ -517,12 +523,14 @@ class Session(unittest.TestCase):
         c = sqlite3.connect(self.dbp)
         c.executemany("insert into WorldAreas values (?,?,?,?)", [("SynthTwin", "Twin", 50, 0x1234), ("Txt", "Text hash", 9, "4660x"),
                                                                 ("Txt2", "Text hash 2", 9, "17185"), ("Inf", "Inf", 1, float("inf")),
-                                                                ("Frac", "Frac", 1, 4660.9), ("Big", "Big", 1, 1 << 20)])
+                                                                ("Frac", "Frac", 1, 4660.9), ("Big", "Big", 1, 1 << 20),
+                                                                ("Esc\x07", "Red\x1b[31m", 1, 0x42)])
         c.commit(); c.close()
         capq.configure(["--cache", self.cache, "--client-db", self.dbp])
         a = capq.areas()
         self.assertEqual(a[0x1234], ("SynthTown | SynthTwin", "Synthetic Town | Twin", 40))
-        self.assertEqual(a[0x4321][0], "Txt2"); self.assertEqual(len(a), 3)
+        self.assertEqual(a[0x4321][0], "Txt2"); self.assertEqual(len(a), 4)
+        self.assertEqual(a[0x42][:2], ("'Esc\\x07'", "'Red\\x1b[31m'"))   # no control character reaches the terminal
 
     def test_cache_tmp_removed(self):
         with unittest.mock.patch.object(capq.marshal, "dump", side_effect=ValueError("unmarshallable")), \
@@ -546,9 +554,10 @@ class Session(unittest.TestCase):
         self.assertIn("not cached", err.getvalue())   # no .summary.json: maybe still recording, the parts not final
         self.assertIsNone(capq.read_cache(os.path.join(self.cache, "session-capture-20000101-000000.bin"),
                                           capq.inputs([os.path.join(other, "capture-20000101-000000.jsonl")])))
-        with open(os.path.join(self.cache, "session-capture-20000101-000000.bin"), "wb") as f: f.write(b'\x01garbage')
-        with contextlib.redirect_stderr(io.StringIO()):
-            self.assertIn("1 part(s), 1 records", self.run_cli("zones"))   # a broken cache is rebuilt
+        for junk in (b'\x01garbage', b'(' * 64):   # the second: marshal asks for a huge tuple (MemoryError)
+            with open(os.path.join(self.cache, "session-capture-20000101-000000.bin"), "wb") as f: f.write(junk)
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertIn("1 part(s), 1 records", self.run_cli("zones"))   # a broken cache is rebuilt
         self.args[1] = os.path.join(self.tmp.name, "logs")   # a part added to a cached session is read
         with open(os.path.join(self.args[1], "capture-20000101-000000-part3.jsonl"), "w", encoding="utf-8") as f:
             f.write(json.dumps({"seq": 7, "t": 6000, "dir": "S2C", "conn": 3, "len": 2, "hex": "02c7"}) + "\n")

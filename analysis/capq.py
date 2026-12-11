@@ -10,7 +10,8 @@
 <session>: capture-YYYYMMDD-HHMMSS, YYYYMMDD-HHMMSS, or a path to its first .jsonl. t is seconds since the recorder's
 t0 (as capture_decode.py); zones are numbered as the session summary's zone index; "video" is the OBS recording time
 (from the session's .summary.json). A zone's part is the part number in the file name (the summary counts the parts
-found, so the two differ after a missing part, or a part file capq skips: part 0 or 1, the same number twice).
+found, so the two differ after a missing part, or a part file capq skips: part 0 or 1, the same number twice; if
+such a skipped file holds zones, the zone numbers differ from the summary's too).
 A part file's name must match the session's exactly; only the .jsonl may differ in case, where the file system
 ignores case. The whole session is held in memory (about the size of its files).
 
@@ -56,7 +57,7 @@ def read_cache(p, built_from):
     try:
         with open(p, 'rb') as f: src, v = marshal.load(f)
         return v if src == (CACHE_VERSION, built_from) else None
-    except (OSError, EOFError, ValueError, TypeError):
+    except (OSError, EOFError, ValueError, TypeError, MemoryError, RecursionError):   # a damaged file: rebuild
         return None
 
 
@@ -197,8 +198,10 @@ def knowledge():
 
 
 def areas():
-    """WorldAreas.HASH16 -> (Id, Name, AreaLevel); two areas with one hash show both ("a | b", level of the first)."""
+    """WorldAreas.HASH16 -> (Id, Name, AreaLevel); two areas with one hash show both ("a | b", level of the first).
+    A text with control characters (ESC, BEL: a damaged or crafted export) is shown as its repr, not sent to the terminal."""
     out = {}
+    safe = lambda s: repr(s) if isinstance(s, str) and not s.isprintable() else s
     with db() as c:
         try:
             for i, n, lv, h in (c.execute('select Id, Name, AreaLevel, HASH16 from WorldAreas order by Id') if c else ()):
@@ -206,6 +209,7 @@ def areas():
                 try: h = int(h)   # an export may store it as text
                 except (TypeError, ValueError, OverflowError): continue
                 if not 0 <= h <= 0xffff: continue
+                i, n = safe(i), safe(n)
                 out[h] = (f"{out[h][0]} | {i}", f"{out[h][1]} | {n}", out[h][2]) if h in out else (i, n, lv)
         except sqlite3.Error as e:
             print(f"capq: no area names ({e})", file=sys.stderr); return {}
@@ -371,7 +375,7 @@ def opt(args, key, default=None, conv=float):
     """Removes `key value` from args and returns conv(value), else default."""
     if key not in args: return default
     i = args.index(key)
-    if i + 1 == len(args): raise SystemExit(f"{key} needs a value")
+    if i + 1 == len(args) or args[i + 1].startswith('--'): raise SystemExit(f"{key} needs a value")   # not the next option
     try: v = conv(args[i + 1])
     except ValueError: raise SystemExit(f"{key}: bad value {args[i + 1]!r}")
     del args[i:i + 2]
@@ -431,7 +435,7 @@ def main(argv):
     elif cmd == 'ents':
         flt = args[0] if args else ''; N = names(); live, done, last = {}, [], {}
         for part, seq, t, s2c, cn, mid, b, nz in sel:
-            last[cn] = max(last.get(cn, t), t)   # t is not ordered
+            if not nz: last[cn] = max(last.get(cn, t), t)   # t is not ordered; a damaged t (nz) says nothing
             if not nz and ((s2c and mid == 0x001d) or (not s2c and mid == 0x000f)):   # as zones()   # the zone ends: so does what is still in it
                 for k in [k for k in live if k[0] == cn]:
                     v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], max(v[0], t), v[2], v[3], 'zone end']))
@@ -445,7 +449,8 @@ def main(argv):
                 if k in live and live[k][1] is None: live[k][1] = max(live[k][0], t)
         end = e.get('end', e['last'] if any(x['first'] > e['last'] for x in Z) else None) if zone is not None else None
         for k in list(live):   # what is left when its zone ends (or the game moved on to a later zone) ends with it
-            z = end if zone is not None else last[k[0]] if any(x['first'] > last[k[0]] for x in Z) else None
+            lc = last.get(k[0])   # None: the connection has only damaged records
+            z = end if zone is not None else lc if lc is not None and any(x['first'] > lc for x in Z) else None
             if z is not None:
                 v = live.pop(k); done.append((k, v if v[1] is not None else [v[0], max(v[0], z), v[2], v[3], 'zone end']))
         for (cn, eid), (a, z, n, seq, why) in sorted(done + list(live.items()), key=lambda x: (x[1][0], x[1][3])):
@@ -481,6 +486,6 @@ if __name__ == '__main__':
     try:
         rc = main(sys.argv[1:]); sys.stdout.flush()   # the last buffer's closed pipe shows here, not at exit
     except OSError as e:   # the reader stopped early (| more, | head); Windows reports a closed pipe as EINVAL
-        if not isinstance(e, BrokenPipeError) and e.errno != errno.EINVAL: raise
+        if not isinstance(e, BrokenPipeError) and not (e.errno == errno.EINVAL and e.filename is None): raise   # a path: real
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno()); sys.exit(1)
     sys.exit(rc)
