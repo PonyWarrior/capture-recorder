@@ -128,7 +128,7 @@ function Check($file = $cur) {
     return $code
 }
 
-# M: a numbered marker at this moment (time taken at the key press), an OBS chapter, then an optional label.
+# M: a numbered marker at this moment (time taken when the loop reads the key: within ~0.3 s, or after a running C/N), an OBS chapter, then an optional label.
 # capture_summary.py places each in its part, record and zone.
 $markerN = 0
 function Marker {
