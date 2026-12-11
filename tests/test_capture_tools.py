@@ -1241,8 +1241,10 @@ class VerifiedVersions(unittest.TestCase):   # tests/check_verified_versions.py,
         data["verified"] = [self.newer(link_time="0x00000000")]
         self.assertRegex(" ".join(self.cvv.problems(data)), "no link time|non-zero")
         data = copy.deepcopy(self.data)
-        data["verified"].append(self.newer(verified="2999-01-01"))
-        self.assertIn("verified date 2999-01-01 is in the future", " ".join(self.cvv.problems(data)))
+        for day in ("2999-01-01", "9999-12-31"):   # the last day of all: no overflow
+            data = copy.deepcopy(self.data)
+            data["verified"].append(self.newer(verified=day))
+            self.assertIn(f"verified date {day} is in the future", " ".join(self.cvv.problems(data)))
 
     def test_malformed_refused(self):
         entry = self.data["verified"][-1]

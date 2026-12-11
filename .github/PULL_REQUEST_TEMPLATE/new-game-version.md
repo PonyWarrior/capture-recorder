@@ -47,7 +47,7 @@ panels"; parts: N>
       count is at least 1; no WAIT
 - [ ] The character list was scrubbed (`scrubbed character list` in the scrub output, or `scrubbed` on that record)
 - [ ] Name search: nothing found
-- [ ] Entry appended last in `verified-versions.json` (newest link time last), `verified` = the date of the test
+- [ ] Entry added in `link_time` order in `verified-versions.json` (normally last: newest link time last), `verified` = the date of the test
       session, `redacted` / `scrubbed` match what the code covers on this build
 - [ ] Moved ids or signatures are fixed in the code, with tests
 - [ ] README lines naming the newest verified build updated

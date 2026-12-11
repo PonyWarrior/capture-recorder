@@ -82,14 +82,15 @@ def problems(data):
     today = datetime.datetime.now(datetime.timezone.utc).date()
     for e, t in zip(entries, links):
         day = datetime.date.fromisoformat(e["verified"])
+        if day > today + datetime.timedelta(days=1):
+            out.append(f"{e['game_version']}: verified date {e['verified']} is in the future")
+            continue   # its link time can't be checked against it (and 9999-12-31 + 1 day overflows)
         end = datetime.datetime.combine(day + datetime.timedelta(days=1), datetime.time(), datetime.timezone.utc)
         if t == 0:
             out.append(f"{e['game_version']}: link_time 0x00000000 is no link time")
         elif t >= end.timestamp():
             out.append(f"{e['game_version']}: link_time {e['link_time']} is after its verified date {e['verified']} "
                        "(a build can't be verified before it was built)")
-        if day > today + datetime.timedelta(days=1):
-            out.append(f"{e['game_version']}: verified date {e['verified']} is in the future")
     return out
 
 
