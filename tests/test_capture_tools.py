@@ -752,7 +752,7 @@ class Scripts(unittest.TestCase):
         import py_compile
         with tempfile.TemporaryDirectory() as d:
             for f in ("frida/run.py", "capture_sigs.py", "scrub_capture.py", "check_capture.py", "obs_sync.py",
-                      "capture_summary.py", "client_version.py", "consent.py"):
+                      "capture_summary.py", "client_version.py", "consent.py", "linux/proton_capture.py"):
                 py_compile.compile(str(SCRIPTS / f), doraise=True, cfile=str(Path(d) / "x.pyc"))
 
     def test_run_refuses_recorder_without_records(self):
@@ -1182,6 +1182,229 @@ class Consent(unittest.TestCase):
             self.skipTest("this README has no WARNING block")
         text = " ".join(block).replace("**", "").replace("[Frida](https://frida.re)", "Frida")
         self.assertEqual(" ".join(text.split()), consent.WARNING)
+
+
+class Proton(unittest.TestCase):
+    """Linux/Proton receiver, writer, Steam library discovery and launch options (offline, no game or Proton)."""
+
+    def _mod(self):
+        linux_dir = str(SCRIPTS / "linux")
+        if linux_dir not in sys.path:
+            sys.path.insert(0, linux_dir)
+        import proton_capture
+        return proton_capture
+
+    def test_writer_scrub_and_empty_cleanup(self):
+        pc = self._mod()
+        with tempfile.TemporaryDirectory() as d:
+            # empty capture (even with a client header) removes its jsonl file on close
+            empty = Path(d) / "empty.jsonl"
+            w0 = pc.Writer(empty, scrub_capture.Scrubber())
+            w0.begin(VERIFIED_CLIENT)
+            self.assertEqual(w0.close(), 0)
+            self.assertFalse(empty.exists())
+
+            # live + final scrub across header, records and sibling .log
+            cap = Path(d) / "proton-1.jsonl"
+            w1 = pc.Writer(cap, scrub_capture.Scrubber())
+            w1.begin(VERIFIED_CLIENT | {"path": "/games/HeroAlpha/PathOfExileSteam.exe"})
+            w1.log_event({"attached": 1, "note": "HeroAlpha"})
+            login_open = b"\x00\x02"
+            char_list = (b"\x00\x17\x01" + w("HeroAlpha") + w("Standard") + bytes(14) + b"\x00\x18\x00\x00")
+            earlier = b"\x00\x05" + b"HeroAlpha"
+            w1.write({"records": [
+                {"seq": 0, "t": 1, "dir": "C2S", "conn": 1, "len": 4, "kept": 2, "framed": "flush"},
+                {"seq": 1, "t": 2, "dir": "S2C", "conn": 1, "len": len(earlier)},
+                {"seq": 2, "t": 3, "dir": "S2C", "conn": 1, "len": len(char_list)},
+            ]}, login_open + earlier + char_list)
+            self.assertEqual(w1.close(), 3)
+            # write after close is a safe no-op
+            w1.write({"records": [{"seq": 3, "t": 4, "dir": "S2C", "conn": 1, "len": 2}]}, b"\x00\x05")
+            self.assertEqual(scrub_capture.header(cap)["game_version"], VERIFIED_CLIENT["game_version"])
+            self.assertNotIn("HeroAlpha", scrub_capture.header(cap)["path"])
+            text = cap.read_text(encoding="utf-8")
+            self.assertNotIn(b"HeroAlpha".hex(), text)
+            self.assertNotIn("HeroAlpha", cap.with_suffix(".log").read_text(encoding="utf-8"))
+
+    def test_consent_and_version_gate(self):
+        pc = self._mod()
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "PathOfExileSteam.exe"
+            exe.write_bytes(b"MZ not really a game")
+            records = Path(d) / "out.jsonl"
+            # Non-interactive unaccepted consent refuses before touching anything.
+            env_no_consent = os.environ | {"LOCALAPPDATA": str(Path(d) / "empty-appdata")}
+            r1 = subprocess.run([sys.executable, str(SCRIPTS / "linux/proton_capture.py"), "--exe", str(exe),
+                                 "--records", str(records), "--steam-options"],
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env_no_consent, timeout=30)
+            self.assertNotEqual(r1.returncode, 0)
+            self.assertIn("has not been accepted yet", r1.stderr)
+            self.assertFalse(records.exists())
+            # With consent accepted, an unverified exe is refused before building or writing records.
+            r2 = subprocess.run([sys.executable, str(SCRIPTS / "linux/proton_capture.py"), "--exe", str(exe),
+                                 "--records", str(records), "--steam-options"],
+                                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+            self.assertNotEqual(r2.returncode, 0)
+            self.assertIn("update the recorder or verify this version", r2.stderr.lower())
+            self.assertFalse(records.exists())
+            # gate() accepts a verified build and returns scrubbed path.
+            old = {k: v for k, v in VERIFIED_CLIENT.items() if k != "game_version"} | {"sha256": "cd" * 32,
+                                                                                        "link_time": "0x6af26d5e"}
+            with unittest.mock.patch.object(client_version, "identify", lambda p: dict(old)):
+                hdr = pc.gate(str(exe))
+            self.assertEqual(hdr["not_newer_than"], "3.30.0e")
+            self.assertEqual(hdr["path"], scrub_capture.scrub_local(os.path.realpath(exe)))
+
+    def test_steam_discovery_and_launch_options(self):
+        pc = self._mod()
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "steam"
+            extra = Path(d) / "extra"
+            (root / "steamapps").mkdir(parents=True)
+            vdf_extra = str(extra).replace("\\", "\\\\")
+            (root / "steamapps/libraryfolders.vdf").write_text(
+                f'"libraryfolders"\n{{\n\t"0"\n\t{{\n\t\t"path"\t\t"{vdf_extra}"\n\t}}\n}}\n', encoding="utf-8")
+            (extra / "steamapps/common/PoE Custom").mkdir(parents=True)
+            exe = extra / "steamapps/common/PoE Custom/PathOfExileSteam.exe"
+            exe.write_bytes(b"MZ")
+            (extra / "steamapps/appmanifest_238960.acf").write_text(
+                '"AppState"\n{\n\t"installdir"\t\t"PoE Custom"\n}\n', encoding="utf-8")
+            pfx = extra / "steamapps/compatdata/238960/pfx"
+            pfx.mkdir(parents=True)
+            libs = pc.steam_libraries([root])
+            self.assertEqual(pc.default_game(libs), exe.resolve())
+            self.assertEqual(pc.default_prefix(libs), pfx.resolve())
+            opts = pc.launch_options({"CAPTURE_IMAGE": str(exe), "CAPTURE_EXE": exe.name,
+                                      "CAPTURE_NO_REDACT": "1"}, "/tmp/a b.so")
+            self.assertIn("LD_PRELOAD='/tmp/a b.so'\"${LD_PRELOAD:+:$LD_PRELOAD}\"", opts)
+            self.assertNotIn("CAPTURE_NO_REDACT", opts)
+            self.assertTrue(opts.endswith(" %command%"))
+
+    def test_extract_devkit_dot_slash(self):
+        import tarfile
+        pc = self._mod()
+
+        def make_tar(entries):
+            buf = io.BytesIO()
+            with tarfile.open(fileobj=buf, mode="w:xz") as tf:
+                for name, data in entries:
+                    info = tarfile.TarInfo(name)
+                    info.size = len(data)
+                    tf.addfile(info, io.BytesIO(data))
+            return buf.getvalue()
+
+        with tempfile.TemporaryDirectory() as d:
+            # Real 17.26.2 devkit stores members with a leading './'
+            t1 = Path(d) / "dot"
+            pc.extract_devkit(make_tar([("./frida-gumjs.h", b"hdr"), ("./libfrida-gumjs.a", b"lib")]), t1)
+            self.assertEqual((t1 / "frida-gumjs.h").read_bytes(), b"hdr")
+            self.assertEqual((t1 / "libfrida-gumjs.a").read_bytes(), b"lib")
+            # Plain names also work; path-traversal or missing files fail closed
+            t2 = Path(d) / "plain"
+            pc.extract_devkit(make_tar([("frida-gumjs.h", b"h2"), ("libfrida-gumjs.a", b"l2")]), t2)
+            self.assertEqual((t2 / "frida-gumjs.h").read_bytes(), b"h2")
+            with self.assertRaises(SystemExit):
+                pc.extract_devkit(make_tar([("../frida-gumjs.h", b"bad"), ("./libfrida-gumjs.a", b"lib")]),
+                                  Path(d) / "bad")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux AF_UNIX/SO_PEERCRED only")
+    def test_receiver_protocol_and_lock_isolation(self):
+        import socket as sockmod
+        import struct
+        pc = self._mod()
+        with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
+            sock_path = Path(d) / "cap.sock"
+            cap = Path(d) / "proton-test.jsonl"
+            writer = pc.Writer(cap, scrub_capture.Scrubber())
+            rec1 = pc.Receiver(sock_path, writer, verify_client=lambda: dict(VERIFIED_CLIENT))
+            rec1.start()
+            self.assertTrue(rec1.listening.wait(3))
+            self.assertIsNone(rec1.error)
+            # A second receiver must fail on flock without unlinking rec1's live socket.
+            cap2 = Path(d) / "proton-test-2.jsonl"
+            writer2 = pc.Writer(cap2, None)
+            rec2 = pc.Receiver(sock_path, writer2)
+            rec2.start()
+            self.assertTrue(rec2.closed.wait(3))
+            self.assertIsNotNone(rec2.error)
+            self.assertTrue(sock_path.exists())
+            writer2.close()
+            # Connect a fake agent over AF_UNIX and send recorder + records + handle finish control.
+            cli = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
+            cli.connect(str(sock_path))
+
+            def send_frame(obj, binary=b""):
+                body = json.dumps(obj).encode()
+                cli.sendall(struct.pack("<II", len(body), len(binary)) + body + binary)
+
+            def read_control(sock):
+                (n,) = struct.unpack("<I", pc.recv_exact(sock, 4))
+                return json.loads(pc.recv_exact(sock, n))
+
+            # Receiver must send initial config before agent sends recorder/records.
+            self.assertEqual(read_control(cli), {"type": "config", "redact": True})
+            send_frame({"type": "send", "payload": {"type": "recorder", "t0": "2026-12-10T10:00:00.000Z",
+                                                    "module": "PathOfExileSteam.exe", "build_link_time": "0x6b0cc6a3",
+                                                    "redact": True, "hooks": {}}})
+            send_frame({"type": "send", "payload": {"type": "records", "records": [
+                {"seq": 0, "t": 1, "dir": "C2S", "conn": 1, "len": 4, "kept": 2, "framed": "flush"},
+            ]}}, b"\x00\x02")
+            self.assertTrue(rec1.ready.wait(3))
+
+            def respond_finish():
+                ctrl = read_control(cli)
+                if ctrl.get("type") == "finish":
+                    send_frame({"type": "send", "payload": {"type": "finished", "seq": 1}})
+
+            t = threading.Thread(target=respond_finish, daemon=True)
+            t.start()
+            rec1.finish(timeout=3)
+            t.join(3)
+            cli.close()
+            self.assertTrue(rec1.finished.is_set())
+            self.assertEqual(writer.close(), 1)
+            self.assertEqual(scrub_capture.header(cap), VERIFIED_CLIENT)
+            log_lines = [json.loads(x) for x in cap.with_suffix(".log").read_text(encoding="utf-8").splitlines()]
+            self.assertTrue(any("attached" in x for x in log_lines))
+            self.assertTrue(any(x.get("payload", {}).get("type") == "recorder" for x in log_lines))
+            self.assertTrue(any("detached" in x for x in log_lines))
+
+            # Mismatched agent redaction must abort before writing any records.
+            cap_bad = Path(d) / "proton-bad.jsonl"
+            w_bad = pc.Writer(cap_bad, scrub_capture.Scrubber())
+            rec_bad = pc.Receiver(sock_path, w_bad, redact=True, verify_client=lambda: dict(VERIFIED_CLIENT))
+            rec_bad.start()
+            self.assertTrue(rec_bad.listening.wait(3))
+            cli2 = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
+            cli2.connect(str(sock_path))
+            self.assertEqual(read_control(cli2), {"type": "config", "redact": True})
+            body = json.dumps({"type": "send", "payload": {"type": "recorder", "redact": False, "hooks": {}}}).encode()
+            cli2.sendall(struct.pack("<II", len(body), 0) + body)
+            self.assertTrue(rec_bad.closed.wait(3))
+            cli2.close()
+            self.assertIsNotNone(rec_bad.error)
+            self.assertIn("redaction mismatch", str(rec_bad.error))
+            self.assertEqual(w_bad.close(), 0)
+            self.assertFalse(cap_bad.exists())
+
+            # Mismatched live build_link_time vs verified exe must also abort before writing any records.
+            cap_lt = Path(d) / "proton-bad-lt.jsonl"
+            w_lt = pc.Writer(cap_lt, scrub_capture.Scrubber())
+            rec_lt = pc.Receiver(sock_path, w_lt, redact=True, verify_client=lambda: dict(VERIFIED_CLIENT))
+            rec_lt.start()
+            self.assertTrue(rec_lt.listening.wait(3))
+            cli3 = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
+            cli3.connect(str(sock_path))
+            self.assertEqual(read_control(cli3), {"type": "config", "redact": True})
+            body3 = json.dumps({"type": "send", "payload": {
+                "type": "recorder", "redact": True, "build_link_time": "0x6c000000", "hooks": {}}}).encode()
+            cli3.sendall(struct.pack("<II", len(body3), 0) + body3)
+            self.assertTrue(rec_lt.closed.wait(3))
+            cli3.close()
+            self.assertIsNotNone(rec_lt.error)
+            self.assertIn("does not match verified exe", str(rec_lt.error))
+            self.assertEqual(w_lt.close(), 0)
+            self.assertFalse(cap_lt.exists())
 
 
 class Recorder(unittest.TestCase):

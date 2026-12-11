@@ -22,8 +22,10 @@ This is not affiliated with or endorsed by Grinding Gear Games.
 
 ## Requirements
 
-- Windows (the client and the launcher are Windows only), Python 3
-- `pip install frida pefile` (the launcher offers to install them)
+- Windows (`Record capture.cmd`, `frida/run.py`) or Linux x86_64 with Proton (`./capture-poe-proton.sh`, see
+  "Linux/Proton"), Python 3
+- Windows: `pip install frida pefile` (the launcher offers to install them)
+- Linux/Proton: `g++`, `pip install pefile`, and `umu-run` (`umu-launcher`) or Steam launch options
 - Optional: Node.js (one self-test runs the Frida script under node), OBS 28+ with its WebSocket server on (video sync)
 
 ## Quick start
@@ -69,6 +71,7 @@ python capture_summary.py logs\cap.jsonl --exe "<path>\PathOfExileSteam.exe"
 | file | what |
 |---|---|
 | `Record capture.cmd`, `record.ps1` | the launcher: checks, start, N / C / S, scrub, decode, check, summary |
+| `capture-poe-proton.sh`, `linux/` | Linux/Proton launcher, GumJS `LD_PRELOAD` loader (`proton-recorder.cpp`) and receiver (`proton_capture.py`) |
 | `frida\record-all.js` | the Frida script: finds the hook sites by signature, copies messages into a queue |
 | `frida\run.py` | the runner: attaches, writes the records (scrubbed), parts, samples, clean stop |
 | `client_version.py` | identifies a client build (exe SHA-256, file version, link time) and checks it against `verified-versions.json` |
@@ -208,6 +211,33 @@ Run `python capture_sigs.py <exe>` (the launcher does). If a signature matches 0
 2. Take the same instruction run as the old pattern, wildcard (`??`) struct offsets, displacements and relative
    targets, keep opcodes and registers. Update `pattern`, `hook` and the `fields` byte offsets.
 3. `capture_sigs.py` again: one match each, plausible offsets.
+
+## Linux/Proton
+
+Direct Frida attachment to a Wine/Proton process is unreliable, so on Linux x86_64 the recorder preloads Frida GumJS
+into the Wine process (`LD_PRELOAD`) before Wine replaces its ELF image, then loads the same `frida/record-all.js`
+hooks and streams batches over a private Unix domain socket (`0o700` directory, `0o600` socket, `SO_PEERCRED` UID
+check).
+
+Requirements: Linux x86_64, Python 3, `pefile` (`pip install pefile`, for build verification), `g++`, and either
+`umu-run` (`umu-launcher`) or Steam launch options. The first run asks the same one-time risk prompt (`consent.py`),
+checks the game exe against `verified-versions.json` (`client_version.py`, re-checked when the client connects),
+downloads the pinned Frida GumJS devkit (`17.26.2`, SHA-256 checked) into `linux/.tools/`, and compiles
+`linux/.build/proton-recorder.so` (both git-ignored).
+
+```
+./capture-poe-proton.sh                   # launches Path of Exile via umu-run/Proton and records both directions
+./capture-poe-proton.sh --steam-options   # prints Steam launch options and waits for you to launch from Steam
+```
+
+Options (`./capture-poe-proton.sh --help`): `--exe`, `--prefix`, `--proton`, `--records <path.jsonl>`, `--start-steam`,
+`--no-check`, and `--no-redact` (local verification only; sent over the control socket by the receiver, never put in
+Steam launch options). If `Proton - Experimental` is not found in your Steam libraries, the `GE-Proton` fallback lets
+`umu-run` download Proton (pass `--proton <path>` to pick a local Proton folder instead). When using `--steam-options`,
+clear Path of Exile's Steam Launch Options again once you are done recording so later launches do not keep preloading
+the library. Press **Ctrl-C** before closing the game to flush the final queue, detach the hooks, and leave the game
+running. Output is the same scrubbed JSONL format (starting with the `{"client": ...}` header line, plus sibling `.log`) as
+`frida/run.py`, followed by `check_capture.py`, and the same warning and scrubbing limits above apply.
 
 ## Video (OBS)
 

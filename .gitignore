@@ -4,3 +4,5 @@ __pycache__/
 *.pyc
 *.jsonl
 capture_decode.src
+linux/.build/
+linux/.tools/
