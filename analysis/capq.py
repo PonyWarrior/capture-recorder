@@ -18,7 +18,7 @@ Paths (options, else capq.local.json next to this file, paths in it relative to 
   capq.local.json uses the same names with underscores, e.g. {"logs": "../logs", "client_db": "../data/client.db"}.
 Message meanings: messages-3.30.json (shared, hand-kept; add what you learn). Byte decoders: decoders.py.
 """
-import collections, contextlib, datetime, json, marshal, os, pathlib, re, sqlite3, struct, sys, zipfile
+import collections, contextlib, datetime, json, marshal, os, pathlib, re, sqlite3, struct, sys, zipfile, zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 LOCAL = os.path.join(HERE, "capq.local.json")   # optional per-machine defaults (git-ignored)
@@ -106,7 +106,9 @@ def names():
             try: _db_paths(c, rx, paths)
             except sqlite3.Error as e:   # connect is lazy: a non-database file only fails here
                 print(f"capq: no names from --client-db ({e})", file=sys.stderr); c = None
-        _zip_paths(rx, paths)
+        try: _zip_paths(rx, paths)
+        except (OSError, EOFError, zipfile.BadZipFile, zlib.error) as e:
+            print(f"capq: no names from --game-files ({e})", file=sys.stderr)
         paths |= {p.rsplit('.', 1)[0] for p in paths if p.endswith(('.ot', '.ao', '.otc', '.aoc'))}
         for p in paths: table.setdefault(H(p), p)
         if c:
