@@ -7,3 +7,5 @@ capture_decode.src
 frida/run_local.py
 analysis/cache/
 analysis/capq.local.json
+linux/.build/
+linux/.tools/
