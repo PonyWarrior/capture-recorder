@@ -13,8 +13,19 @@ MONSTER = "Metadata/Monsters/Synthetic/Blob"
 def msg(mid, body): return struct.pack('>H', mid) + body
 
 
-def area_msg(inst, h, level, league=b"Test"):
-    return msg(0x001d, struct.pack('>IHH', inst, h, len(league)) + league + bytes(8) + bytes([0x40, 0, 0, level, 0, 0])
+def encode_wstr(s):
+    out = bytearray(struct.pack('>H', len(s)))
+    for ch in s:
+        cp = ord(ch)
+        if cp < 0x80: out.append(cp)
+        elif cp <= 0xffff: out.append(0x80); out.extend(cp.to_bytes(2, 'little'))
+        else: out.append(0xc0); out.extend(cp.to_bytes(4, 'little'))
+    return bytes(out)
+
+
+def area_msg(inst, h, level, league="Test"):
+    raw = encode_wstr(league.decode('ascii') if isinstance(league, bytes) else league)
+    return msg(0x001d, struct.pack('>IH', inst, h) + raw + bytes(8) + bytes([0x40, 0, 0, level, 0, 0])
                + struct.pack('>H', 0) + struct.pack('>H', 0) + b'\x00' + struct.pack('>H', 0) + b'\x02' + b'\x05\x7f' + b'\x01\x03')
 
 
@@ -48,6 +59,10 @@ class Decoders(unittest.TestCase):
         a = decoders.area_info(area_msg(7, 0x1234, 0))
         self.assertEqual((a["instance"], a["area_hash"], a["league"], a["level"]), (7, 0x1234, "Test", 0))
         self.assertEqual(a["stats"], [(5, -1), (1, 3)])
+        # Non-ASCII compact wide string league must not shift seed/flags/level/stats
+        a2 = decoders.area_info(area_msg(8, 0x2222, 83, "Café"))
+        self.assertEqual((a2["instance"], a2["area_hash"], a2["league"], a2["level"], a2["stats"]),
+                         (8, 0x2222, "Café", 83, [(5, -1), (1, 3)]))
 
     def test_objects(self):
         self.assertEqual(decoders.create(create_msg(9, 0xabc, 300, 400)), {"id": 9, "order": 1, "check": 0, "type": 0xabc, "x": 300, "y": 400})
@@ -57,9 +72,9 @@ class Decoders(unittest.TestCase):
         self.assertEqual(decoders.action(act), {"id": 9, "x": 12, "y": 34})
 
     def test_stash_tabs(self):
-        tab = struct.pack('>II', 1, 2) + struct.pack('>H', 3) + b"Tab" + struct.pack('>H', 1) + b"x" + struct.pack('>HBBH', 0, 0x10, 0, 0xffff) + b'\x01\x02\x03\x07' + b'\x09'
+        tab = struct.pack('>II', 1, 2) + encode_wstr("Café") + struct.pack('>H', 1) + b"x" + struct.pack('>HBBH', 0, 0x10, 0, 0xffff) + b'\x01\x02\x03\x07' + b'\x09'
         t = decoders.stash_tabs(msg(0x013e, b'\x01\x00' + struct.pack('>H', 1) + tab))
-        self.assertEqual((t["tabs"][0]["name"], t["tabs"][0]["type"], t["tabs"][0]["byte"], t["rest"]), ("Tab", 7, 9, 0))
+        self.assertEqual((t["tabs"][0]["name"], t["tabs"][0]["type"], t["tabs"][0]["byte"], t["rest"]), ("Café", 7, 9, 0))
 
     def test_inventory(self):
         item = struct.pack('>HI', 6, 0xdead) + struct.pack('<H', 1)
@@ -74,6 +89,13 @@ class Decoders(unittest.TestCase):
         self.assertEqual((r["index"], r["x"], r["target"], r["max"]), (2, 100, 2.0, 9.0))
         self.assertIn("error", decoders.decode(True, msg(0x02cb, b'\x00')))
         self.assertIsNone(decoders.decode(True, msg(0x7fff, b'')))
+        # Truncated 1-byte message must not match a 2-byte id; truncated 0x02c2 / item / 0x00c5 must error cleanly
+        self.assertIsNone(decoders.decode(True, b'\x1d'))
+        self.assertIn("error", decoders.decode(True, msg(0x02c2, struct.pack('>I', 9) + b'\x70')))
+        self.assertIn("error", decoders.decode(True, msg(0x00c5, b'\x01' + struct.pack('>III', 5, 6, 0x7fffffff))))
+        bad_item = struct.pack('>HI', 50, 0xdead) + struct.pack('<H', 1)
+        self.assertIn("error", decoders.decode(True, msg(0x00c6, b'\x01' + struct.pack('>I', 5) + bytes([0, 0, 12, 5, 0])
+                                                         + b'\x01' + struct.pack('>I', 4) + b'\x00\x00' + bad_item)))
 
 
 class Session(unittest.TestCase):
@@ -193,6 +215,40 @@ class Session(unittest.TestCase):
             c = sqlite3.connect(self.dbp); c.execute("delete from MonsterVarieties"); c.commit(); c.close()
             os.utime(self.dbp, ns=(0, 0))
             self.assertNotIn(capq.H(MONSTER + "@5"), capq.names())   # a changed input rebuilds the names
+
+    def test_custom_jsonl_path_bad_zip_and_edge_cases(self):
+        # Explicit .jsonl not prefixed with 'capture-' (e.g. proton-*.jsonl or cap.jsonl) must load directly
+        custom = os.path.join(self.tmp.name, "proton-1.jsonl")
+        b_area = area_msg(5, 0x1234, 0, "Café")
+        # Login conn 1 sees an S2C message BEFORE C2S 0x0002, then login S2C 0x001d: must still be excluded from zones
+        rows = [{"seq": 0, "t": 1, "dir": "S2C", "conn": 1, "len": 2, "hex": "003e"},
+                {"seq": 1, "t": 2, "dir": "C2S", "conn": 1, "len": 3, "hex": "000200"},
+                {"seq": 2, "t": 3, "dir": "S2C", "conn": 1, "len": len(b_area), "hex": b_area.hex()},
+                {"seq": 3, "t": 500, "dir": "S2C", "conn": 2, "len": len(b_area), "hex": b_area.hex()}]
+        with open(custom, "w", encoding="utf-8") as f:
+            f.write("\n" + "".join(json.dumps(r) + "\n" for r in rows))
+        # Summary with t0: null must not crash video_offset()
+        with open(custom[:-6] + ".summary.json", "w", encoding="utf-8") as f:
+            json.dump({"recorder": {"t0": None}, "obs": [{"record_start": "2000-01-01T00:00:08Z"}]}, f)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(capq.main([custom, "zones", "--cache", self.cache, "--client-db", self.dbp]), 0)
+        lines = out.getvalue().splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertIn("conn   2", lines[1])
+        self.assertIn("video offset None", lines[0])
+        # Negative video time returns '--:--' (never '-1:58.500')
+        s = capq.Session(custom)
+        s.off = -2.0
+        self.assertEqual(s.vt(0.5), "--:--")
+        self.assertEqual(s.vt(61.9999), "01:00.000")
+        # Corrupt --game-files zip degrades gracefully instead of crashing
+        badzip = os.path.join(self.tmp.name, "bad.zip")
+        with open(badzip, "w", encoding="utf-8") as f: f.write("not a zip")
+        out2, err2 = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2):
+            self.assertEqual(capq.main([custom, "ents", "--cache", self.cache, "--game-files", badzip]), 0)
+        self.assertIn("no names from --game-files", err2.getvalue())
 
 
 if __name__ == "__main__":
