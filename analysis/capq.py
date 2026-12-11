@@ -15,9 +15,10 @@ Paths (options, else capq.local.json next to this file, paths in it relative to 
   --client-db FILE  optional SQLite export of the game's data tables (WorldAreas, MonsterVarieties ...): area names and
                     levels, entity names. Without it areas and entities show as hashes.
   --game-files ZIP  optional zip of the game's .ot/.ao/... files: more entity names.
+  capq.local.json uses the same names with underscores, e.g. {"logs": "../logs", "client_db": "../data/client.db"}.
 Message meanings: messages-3.30.json (shared, hand-kept; add what you learn). Byte decoders: decoders.py.
 """
-import collections, contextlib, datetime, json, os, pickle, re, sqlite3, struct, sys, zipfile
+import collections, contextlib, datetime, json, marshal, os, pathlib, re, sqlite3, struct, sys, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -30,13 +31,25 @@ def read_json(p):
     with open(p, encoding='utf-8') as f: return json.load(f)
 
 
-def read_pickle(p):
-    with open(p, 'rb') as f: return pickle.load(f)
+def inputs(paths):
+    """What a cache was built from: (path, size, mtime) of each input file."""
+    return [(os.path.abspath(p), os.path.getsize(p), os.stat(p).st_mtime_ns) for p in paths if p]
 
 
-def write_pickle(p, v):
+def read_cache(p, built_from):
+    """The cached value if it was built from these inputs, else None (missing, stale, foreign or truncated: rebuild).
+    marshal: plain data only, loading it runs no code."""
+    try:
+        with open(p, 'rb') as f: src, v = marshal.load(f)
+        return v if src == built_from else None
+    except (OSError, EOFError, ValueError, TypeError):
+        return None
+
+
+def write_cache(p, built_from, v):
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    with open(p, 'wb') as f: pickle.dump(v, f)
+    with open(p + '.tmp', 'wb') as f: marshal.dump((built_from, v), f)
+    os.replace(p + '.tmp', p)   # an interrupted write never leaves a half cache behind
 
 
 def configure(args):
@@ -49,7 +62,8 @@ def configure(args):
         v = opt(args, '--' + k.replace('_', '-'), None, str)
         if v is not None: CFG[k] = v
     for k in ("client_db", "game_files"):
-        if CFG[k] and not os.path.exists(CFG[k]): CFG[k] = None
+        if CFG[k] and not os.path.exists(CFG[k]):
+            print(f"capq: --{k.replace('_', '-')} {CFG[k]} not found, names off", file=sys.stderr); CFG[k] = None
 
 
 def murmur2(data, seed=0):
@@ -70,14 +84,18 @@ def H(path): return murmur2(bytes(ord(c) & 0xff for c in path))
 
 
 def db():
-    return contextlib.closing(sqlite3.connect(f"file:{CFG['client_db']}?mode=ro", uri=True) if CFG['client_db'] else None)
+    if not CFG['client_db']: return contextlib.nullcontext(None)
+    uri = pathlib.Path(CFG['client_db']).resolve().as_uri() + '?mode=ro'   # escapes # ? % in the path
+    return contextlib.closing(sqlite3.connect(uri, uri=True))
 
 
 def names():
-    """object type hash -> metadata path ("<MonsterVariety>@<level>" for monsters). Built once (~1 min), then cached."""
+    """object type hash -> metadata path ("<MonsterVariety>@<level>" for monsters). Built once (~1 min), then cached
+    until --client-db or --game-files change."""
     if not (CFG['client_db'] or CFG['game_files']): return {}
-    pk = os.path.join(CFG['cache'], "names.pkl")
-    if os.path.exists(pk): return read_pickle(pk)
+    pk, src = os.path.join(CFG['cache'], "names.bin"), inputs([CFG['client_db'], CFG['game_files']])
+    table = read_cache(pk, src)
+    if table is not None: return table
     rx = re.compile(r"Metadata/[A-Za-z0-9_/.\-]+"); paths, table = set(), {}
     with db() as c:
         if c: _db_paths(c, rx, paths)
@@ -85,9 +103,12 @@ def names():
         paths |= {p.rsplit('.', 1)[0] for p in paths if p.endswith(('.ot', '.ao', '.otc', '.aoc'))}
         for p in paths: table.setdefault(H(p), p)
         if c:
-            for (i,) in c.execute('select Id from MonsterVarieties'):   # monsters are created as "<variety>@<level>"
-                for lv in range(1, 101): table.setdefault(H(f'{i}@{lv}'), f'{i}@{lv}')
-    write_pickle(pk, table)
+            try:
+                for (i,) in c.execute('select Id from MonsterVarieties'):   # monsters are created as "<variety>@<level>"
+                    for lv in range(1, 101): table.setdefault(H(f'{i}@{lv}'), f'{i}@{lv}')
+            except sqlite3.Error as e:
+                print(f"capq: no monster names ({e})", file=sys.stderr)
+    write_cache(pk, src, table)
     return table
 
 
@@ -116,7 +137,10 @@ def knowledge():
 def areas():
     """WorldAreas.HASH16 -> (Id, Name, AreaLevel)."""
     with db() as c:
-        return {h: (i, n, lv) for i, n, lv, h in c.execute('select Id, Name, AreaLevel, HASH16 from WorldAreas')} if c else {}
+        try:
+            return {h: (i, n, lv) for i, n, lv, h in c.execute('select Id, Name, AreaLevel, HASH16 from WorldAreas')} if c else {}
+        except sqlite3.Error as e:
+            print(f"capq: no area names ({e})", file=sys.stderr); return {}
 
 
 class Session:
@@ -124,6 +148,7 @@ class Session:
         if name.endswith('.jsonl'):
             self.logs, name = os.path.dirname(os.path.abspath(name)), os.path.basename(name)[:-6]
         else:
+            if re.search(r"[/\\]|\.\.", name): raise SystemExit(f"session {name!r}: a name, or a path to its .jsonl")
             self.logs = CFG['logs']
         self.name = name if name.startswith('capture-') else 'capture-' + name
         base = os.path.join(self.logs, self.name)
@@ -133,11 +158,10 @@ class Session:
         self.recs = self._load()
 
     def _load(self):
-        pk = os.path.join(CFG['cache'], self.name + '.pkl')
-        if os.path.exists(pk) and os.path.getmtime(pk) > max(os.path.getmtime(f) for f in self.files):
-            return read_pickle(pk)
-        out = load(self.files)
-        write_pickle(pk, out)
+        pk, src = os.path.join(CFG['cache'], self.name + '.bin'), inputs(self.files)
+        out = read_cache(pk, src)
+        if out is None:
+            out = load(self.files); write_cache(pk, src, out)
         return out
 
     def vt(self, t):
@@ -150,14 +174,16 @@ class Session:
 
 def load(files):
     """Records of all parts as (part, seq, t s, s2c, conn, id, bytes); records without bytes are skipped."""
-    out = []
+    out, bad = [], 0
     for part, f in enumerate(files, 1):
         with open(f, encoding='utf-8') as lines:
             for line in lines:
-                r = json.loads(line)
+                try: r = json.loads(line)
+                except ValueError: bad += 1; continue   # e.g. the last line, cut off when the recorder died
                 if 'hex' not in r: continue
                 b = bytes.fromhex(r['hex'])
                 out.append((part, r['seq'], r['t'] / 1000, r['dir'] == 'S2C', r['conn'], int.from_bytes(b[:2], 'big') if len(b) >= 2 else -1, b))
+    if bad: print(f"capq: {bad} unreadable line(s) skipped", file=sys.stderr)
     return out
 
 
@@ -183,7 +209,7 @@ def zones(recs, ar):
         e = z[cn]; e['last'] = t; e['n'] += 1
         if s2c and mid == 0x001d and e['area'] is None and cn not in login:
             try: a = decoders.area_info(b)
-            except (IndexError, struct.error): continue
+            except (IndexError, ValueError, struct.error): continue
             info = ar.get(a['area_hash'])
             e.update(inst=a['instance'], area=a['area_hash'], level=a['level'], aname=info[:2] if info else ('?', '?'),
                      own_level=a['level'] or (info[2] if info else None))
@@ -199,18 +225,41 @@ def label(K, s2c, mid):
 
 
 def opt(args, key, default=None, conv=float):
-    if key in args: i = args.index(key); v = conv(args[i + 1]); del args[i:i + 2]; return v
-    return default
+    """Removes `key value` from args and returns conv(value), else default."""
+    if key not in args: return default
+    i = args.index(key)
+    if i + 1 == len(args): raise SystemExit(f"{key} needs a value")
+    try: v = conv(args[i + 1])
+    except ValueError: raise SystemExit(f"{key}: bad value {args[i + 1]!r}")
+    del args[i:i + 2]; return v
+
+
+def flag(args, key):
+    """Removes key from args; True if it was there."""
+    if key not in args: return False
+    args.remove(key); return True
+
+
+USAGE = {'zones': (0, 0), 'ents': (0, 1), 'win': (2, 2), 'ids': (0, 0), 'find': (1, 1)}
 
 
 def main(argv):
     argv = list(argv); configure(argv)
-    if len(argv) < 2: print(__doc__); return 2
+    zone = opt(argv, '--zone', None, int); conn = opt(argv, '--conn', None, int)
+    head = opt(argv, '--head', 48, int); dec = flag(argv, '--dec'); allm = flag(argv, '--all')
+    if len(argv) < 2 or argv[1] not in USAGE or not USAGE[argv[1]][0] <= len(argv) - 2 <= USAGE[argv[1]][1]:
+        print(__doc__); return 2
     S, cmd, args = Session(argv[0]), argv[1], argv[2:]
+    try:
+        if cmd == 'win': a, z = float(args[0]), float(args[1])
+        if cmd == 'find': mid = int(args[0], 16)
+    except ValueError:
+        print(__doc__); return 2
     K = knowledge()
-    zone = opt(args, '--zone', None, int); conn = opt(args, '--conn', None, int)
     Z = S.zones()
-    if zone is not None: conn = Z[zone - 1]['conn']
+    if zone is not None:
+        if not 1 <= zone <= len(Z): raise SystemExit(f"--zone: 1..{len(Z)}")
+        conn = Z[zone - 1]['conn']
     sel = [r for r in S.recs if conn is None or r[4] == conn]
     if cmd == 'zones':
         print(f"{S.name}: {len(S.files)} part(s), {len(S.recs)} records, video offset {S.off}")
@@ -230,23 +279,22 @@ def main(argv):
             if flt.lower() in n.lower():
                 print(f"conn {cn:3} {eid:#08x} {a:9.3f} ({S.vt(a)}) -> {'alive' if z is None else f'{z:9.3f} ({z - a:7.3f} s)'} seq {seq} {n}")
     elif cmd == 'win':
-        a, z = float(args[0]), float(args[1]); allm = '--all' in args; N = names(); nm = {}; folded = collections.Counter()
+        N = names(); nm = {}; folded = collections.Counter()
         for part, seq, t, s2c, cn, mid, b in sel:
             if s2c and mid == 0x02cb and len(b) >= 16: eid, typ = create(b); nm[(cn, eid)] = N.get(typ, f'?{typ:08x}')
             if not a <= t <= z: continue
             lab, noise = label(K, s2c, mid); d = 'S>C' if s2c else 'C>S'
             if noise and not allm: folded[(d, mid)] += 1; continue
             extra = ''
-            if s2c and mid == 0x02cb: extra = nm[(cn, create(b)[0])]
+            if s2c and mid == 0x02cb and len(b) >= 16: extra = nm[(cn, create(b)[0])]
             elif s2c and mid in (0x02cd, 0x01b5) and len(b) >= 6: extra = nm.get((cn, decoders.oid(b)), '')
             print(f"{t:9.3f} {S.vt(t)} #{cn} {d} 0x{mid:04x} {len(b):5} {lab[:32]:32} {extra or b[2:34].hex()}")
         if folded: print('folded noise:', ', '.join(f"{d} 0x{m:04x} x{n}" for (d, m), n in sorted(folded.items())))
     elif cmd == 'ids':
         c = collections.Counter((r[3], r[5]) for r in sel)
         for (s2c, mid), n in sorted(c.items(), key=lambda x: -x[1]):
-            print(f"{'S>C' if s2c else 'C>S'} 0x{mid:04x} {n:8} {label(K, s2c, mid)[0]}")
+            print(f"{'S>C' if s2c else 'C>S'} {f'0x{mid:04x}' if mid >= 0 else '0x????'} {n:8} {label(K, s2c, mid)[0]}")
     elif cmd == 'find':
-        mid = int(args[0], 16); head = opt(args, '--head', 48, int); dec = '--dec' in args
         for part, seq, t, s2c, cn, m, b in sel:
             if m == mid:
                 body = decoders.decode(s2c, b) if dec else None

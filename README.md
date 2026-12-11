@@ -253,7 +253,10 @@ Names need the game's data, which this repository does not ship: `--client-db` t
 tables (WorldAreas for area names and levels, MonsterVarieties and any table holding `Metadata/` paths for object
 names, which are MurmurHash2 of the path, `<variety>@<level>` for monsters) and `--game-files` a zip of the
 `.ot`/`.ao` files. Without them areas and objects show as hashes. `--logs` points at another logs folder (default
-`logs\`); the options can also live in a git-ignored `analysis\capq.local.json` (paths relative to `analysis\`).
+`logs\`), `--cache` at another cache folder, and `--conn N` picks a connection instead of a `--zone`. The path options
+can also live in a git-ignored `analysis\capq.local.json`, keys with underscores and paths relative to `analysis\`,
+e.g. `{"logs": "../logs", "client_db": "../data/client.db"}`. The caches are rebuilt when the logs or the data files
+change.
 
 ## Other limits
 
