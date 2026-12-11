@@ -46,10 +46,11 @@ def pii(recs, kind, texts=None, context=(), names=()):
     if bad:
         out.append(("LEAK", f"character list: {len(bad)} records not scrubbed"))
     for name, text in (texts or {}).items():
-        hits = {n for _, _, n in scrub_capture.text_hits(text, s.names)}
+        scan = scrub_capture.marker_text(text) if name.endswith(".markers.txt") else text
+        hits = {n for _, _, n in scrub_capture.text_hits(scan, s.names)}
         if hits:
             out.append(("LEAK", f"{name}: {len(hits)} names learned from the capture; run scrub_capture.py"))
-        if name.endswith(scrub_capture.LOCAL) and scrub_capture.local_hits(text):
+        if (name.endswith(scrub_capture.LOCAL) or name.endswith(".markers.txt")) and scrub_capture.local_hits(scan):
             out.append(("LEAK", f"{name}: this PC's home folder or user name; run scrub_capture.py"))
     if not out:
         n = sum("scrubbed" in r for r in recs)

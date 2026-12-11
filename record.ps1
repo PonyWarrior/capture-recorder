@@ -135,7 +135,7 @@ function Marker {
     $script:markerN++
     $time = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss.fffZ')
     if ($obs) { Py (Join-Path $here 'obs_sync.py') $p marker "marker $script:markerN" | ForEach-Object { Say "  $_" } }
-    $label = (Read-Host "Marker $script:markerN at $time. Short label (Enter = none)").Trim()
+    $label = "$(Read-Host "Marker $script:markerN at $time. Short label (Enter = none)")".Trim()
     Add-Content "$p.markers.txt" -Encoding utf8 (@{ marker = $script:markerN; time = $time; label = $label } | ConvertTo-Json -Compress)
     Say "Marker $script:markerN saved. Recording part $part ... (M = marker, N = next item, C = check, S = stop)" Green
 }

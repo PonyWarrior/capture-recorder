@@ -38,6 +38,7 @@ HEX_RUN = re.compile(rb"[0-9a-fA-F]{32,}")
 SIBLINGS = (".log", ".out.txt", ".err.txt", ".timeline.txt", ".summary.txt", ".parts.txt",
             ".summary.json", ".session.txt", ".obs.txt", ".markers.txt")
 LOCAL = (".summary.json", ".session.txt", ".obs.txt")   # written by our tools: no home folder or user name allowed
+ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z")
 
 
 def local_identity():
@@ -379,6 +380,54 @@ def scrub_text(text, names):
     return "".join(pieces) + text[at:]
 
 
+def _marker_obj(line, first=False):
+    raw = line.lstrip("\ufeff") if first else line
+    try:
+        m = json.loads(raw)
+    except json.JSONDecodeError:
+        return None
+    return m if isinstance(m, dict) and "marker" in m else None
+
+
+def marker_text(text):
+    """The user-supplied text of a .markers.txt file (labels, and any non-JSON lines), without the JSON keys or
+    UTC timestamps so learned names like 'Mark' or 'Tim' don't match the structure itself."""
+    out = []
+    for i, line in enumerate(text.splitlines()):
+        m = _marker_obj(line, first=i == 0)
+        if m is None:
+            out.append(line)
+            continue
+        for k, v in m.items():
+            if isinstance(v, str) and not (k == "time" and ISO_TIME.fullmatch(v)):
+                out.append(v)
+    return "\n".join(out)
+
+
+def scrub_markers(text, names):
+    """Scrub learned names and local paths in .markers.txt values without corrupting JSON keys or timestamps."""
+    out = []
+    for i, line in enumerate(text.splitlines(keepends=True)):
+        m = _marker_obj(line, first=i == 0)
+        if m is None:
+            out.append(scrub_local(scrub_text(line, names)))
+            continue
+        changed = False
+        for k, v in list(m.items()):
+            if isinstance(v, str) and not (k == "time" and ISO_TIME.fullmatch(v)):
+                cleaned = scrub_local(scrub_text(v, names))
+                if cleaned != v:
+                    m[k] = cleaned
+                    changed = True
+        if changed:
+            bom = "\ufeff" if i == 0 and line.startswith("\ufeff") else ""
+            eol = "\r\n" if line.endswith("\r\n") else "\n" if line.endswith("\n") else ""
+            out.append(bom + json.dumps(m, ensure_ascii=False) + eol)
+        else:
+            out.append(line)
+    return "".join(out)
+
+
 def session_parts(path):
     """Every part of the recording session `path` belongs to, in order: <base>.jsonl (part 1), <base>-part2.jsonl, ...
     (run.py --rotate-file). Only parts that exist."""
@@ -458,11 +507,14 @@ def scrub_files(paths, scrubber=None, context=None, texts=True):
         stem = str(path.with_suffix(""))
         for ext in SIBLINGS if texts else ():
             p = Path(stem + ext)
-            if p.exists() and (s.names or ext in LOCAL):
+            if p.exists() and (s.names or ext in LOCAL or ext == ".markers.txt"):
                 t = p.read_text(encoding="utf-8", errors="replace")
-                new = scrub_text(t, s.names)
-                if ext in LOCAL:
-                    new = scrub_local(new)
+                if ext == ".markers.txt":
+                    new = scrub_markers(t, s.names)
+                else:
+                    new = scrub_text(t, s.names)
+                    if ext in LOCAL:
+                        new = scrub_local(new)
                 if new != t:
                     p.write_text(new, encoding="utf-8")
                     changed["text files"] += 1

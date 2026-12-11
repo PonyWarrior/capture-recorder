@@ -72,14 +72,17 @@ def area(b):
             "level": b[i] if i < len(b) else None}
 
 
-def video_time(obs, ms, t0):
-    """h:mm:ss.mmm into the OBS video of the time t0 + ms, if OBS logged its record start."""
+def video_time(obs, ms, t0, iso=None):
+    """h:mm:ss.mmm into the OBS video of `iso` (else `t0 + ms`), if OBS logged its record start."""
     start = next((o.get("record_start") for o in obs if o.get("obs") == "start" and o.get("record_start")), None)
-    off = ms_since(start, at(t0, ms) or "") if start else None
+    stamp = iso if iso else (at(t0, ms) if ms is not None else None)
+    off = ms_since(start, stamp) if start and stamp else None
     if off is None or off < 0:
         return None
-    s = off / 1000
-    return f"{int(s // 3600)}:{int(s % 3600 // 60):02d}:{s % 60:06.3f}"
+    sec, msec = divmod(off, 1000)
+    h, rem = divmod(sec, 3600)
+    minute, sec = divmod(rem, 60)
+    return f"{h}:{minute:02d}:{sec:02d}.{msec:03d}"
 
 
 def markers(base, t0):
@@ -131,15 +134,19 @@ def client(exe, hooks):
 
 def zone_index(visits, marks, obs, t0):
     """One entry per zone visit (instance connection with an S2C 0x001d), in time order, numbered from 1, with its
-    wall-clock and video times and the markers made in it."""
+    wall-clock and video times and the markers made in it. Each marker belongs to the latest zone entered at or before
+    its time (half-open intervals [t_start, next t_start)), so quiet tails / --samples don't drop it and overlapping
+    teardown packets don't duplicate it."""
     out = sorted(visits.values(), key=lambda v: v["t_start"])
-    for n, v in enumerate(out, 1):
-        v["zone"] = n
+    for idx, v in enumerate(out):
+        v["zone"] = idx + 1
         v["time"] = at(t0, v["t_start"])
         v["video"] = video_time(obs, v["t_start"], t0)
-        v["markers"] = [m["marker"] for m in marks if m["t"] is not None and v["t_start"] <= m["t"] <= v["t_end"]]
+        next_start = out[idx + 1]["t_start"] if idx + 1 < len(out) else None
+        v["markers"] = [m["marker"] for m in marks if m["t"] is not None and v["t_start"] <= m["t"]
+                        and (next_start is None or m["t"] < next_start)]
     for m in marks:
-        m["video"] = video_time(obs, m["t"], t0) if m["t"] is not None else None
+        m["video"] = video_time(obs, m["t"], t0, iso=m.get("time"))
     return out
 
 
