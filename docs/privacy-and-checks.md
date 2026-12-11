@@ -61,7 +61,8 @@ OK    identifiable info scrubbed (8 records, 4 chat)
 
 The first line is always the client build from the capture's header: `client build verified: <version>` (listed),
 `client build not newer than verified <version>` (a past build), or `no client build in the capture header` (a capture
-made before the version check, so from a past build). All three are OK.
+made before the version check, so from a past build). All three are OK. Otherwise it is UNVERIFIED, or NOLIST when the
+capture has a header but the recorder's `verified-versions.json` can't be read.
 
 Exit code (the worst status wins, in this order):
 
