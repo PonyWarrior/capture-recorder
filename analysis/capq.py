@@ -21,6 +21,7 @@ Message meanings: messages-3.30.json (shared, hand-kept; add what you learn). By
 import collections, contextlib, datetime, json, marshal, os, pathlib, re, sqlite3, struct, sys, zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+LOCAL = os.path.join(HERE, "capq.local.json")   # optional per-machine defaults (git-ignored)
 sys.path.insert(0, HERE)
 import decoders  # noqa: E402
 
@@ -54,9 +55,8 @@ def write_cache(p, built_from, v):
 
 def configure(args):
     """Fill CFG from capq.local.json, then from --logs/--cache/--client-db/--game-files (removed from args)."""
-    local = os.path.join(HERE, "capq.local.json")
-    if os.path.exists(local):
-        for k, v in read_json(local).items():
+    if os.path.exists(LOCAL):
+        for k, v in read_json(LOCAL).items():
             CFG[k] = os.path.normpath(os.path.join(HERE, v)) if v else None
     for k in list(CFG):
         v = opt(args, '--' + k.replace('_', '-'), None, str)
@@ -85,8 +85,12 @@ def H(path): return murmur2(bytes(ord(c) & 0xff for c in path))
 
 def db():
     if not CFG['client_db']: return contextlib.nullcontext(None)
-    uri = pathlib.Path(CFG['client_db']).resolve().as_uri() + '?mode=ro'   # escapes # ? % in the path
-    return contextlib.closing(sqlite3.connect(uri, uri=True))
+    uri = pathlib.Path(CFG['client_db']).resolve().as_uri()   # escapes # ? % in the path
+    if not uri.startswith('file:///'): uri = 'file:////' + uri[len('file://'):]   # UNC: SQLite wants an empty authority
+    try:
+        return contextlib.closing(sqlite3.connect(uri + '?mode=ro', uri=True))
+    except sqlite3.Error as e:
+        print(f"capq: --client-db unusable ({e}), names off", file=sys.stderr); return contextlib.nullcontext(None)
 
 
 def names():
@@ -288,7 +292,7 @@ def main(argv):
             extra = ''
             if s2c and mid == 0x02cb and len(b) >= 16: extra = nm[(cn, create(b)[0])]
             elif s2c and mid in (0x02cd, 0x01b5) and len(b) >= 6: extra = nm.get((cn, decoders.oid(b)), '')
-            print(f"{t:9.3f} {S.vt(t)} #{cn} {d} 0x{mid:04x} {len(b):5} {lab[:32]:32} {extra or b[2:34].hex()}")
+            print(f"{t:9.3f} {S.vt(t)} #{cn} {d} {f'0x{mid:04x}' if mid >= 0 else '0x????'} {len(b):5} {lab[:32]:32} {extra or b[2:34].hex()}")
         if folded: print('folded noise:', ', '.join(f"{d} 0x{m:04x} x{n}" for (d, m), n in sorted(folded.items())))
     elif cmd == 'ids':
         c = collections.Counter((r[3], r[5]) for r in sel)

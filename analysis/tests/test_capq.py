@@ -79,6 +79,7 @@ class Decoders(unittest.TestCase):
 class Session(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); d = self.tmp.name
+        capq.LOCAL = os.path.join(d, "none.json")   # a developer's own capq.local.json must not reach the tests
         logs, self.cache = os.path.join(d, "logs"), os.path.join(d, "cache"); os.makedirs(logs)
         self.dbp = os.path.join(d, "client.db")
         c = sqlite3.connect(self.dbp)
@@ -145,7 +146,8 @@ class Session(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()) as err:
             out = self.run_cli("zones")
         self.assertIn("3 part(s), 10 records", out); self.assertIn("1 unreadable line", err.getvalue())
-        self.assertIn("0x02cb", self.run_cli("win", "5", "7", "--conn", "4"))   # a short create in a window
+        out = self.run_cli("win", "5", "7", "--conn", "4")
+        self.assertIn("0x02cb", out); self.assertIn("0x????", out); self.assertNotIn("0x-001", out)   # short records
         self.assertIn("0x????", self.run_cli("ids", "--conn", "4"))
         for argv in (["ids", "--zone", "0"], ["ids", "--zone", "9"], ["find", "--head"], ["ids", "--zone", "x"]):
             with self.assertRaises(SystemExit): capq.main(["20000101-000000", *argv, *self.args])
@@ -164,8 +166,15 @@ class Session(unittest.TestCase):
         self.assertIn("1 part(s), 1 records", self.run_cli("zones"))
         with open(os.path.join(self.cache, "capture-20000101-000000.bin"), "wb") as f: f.write(b'\x01garbage')
         self.assertIn("1 part(s), 1 records", self.run_cli("zones"))   # a broken cache is rebuilt
+        self.args[1] = os.path.join(self.tmp.name, "logs")   # a part added to a cached session is read
+        with open(os.path.join(self.args[1], "capture-20000101-000000-part3.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"seq": 7, "t": 6000, "dir": "S2C", "conn": 3, "len": 2, "hex": "02c7"}) + "\n")
+        self.assertIn("3 part(s), 8 records", self.run_cli("zones"))
         with contextlib.redirect_stdout(io.StringIO()):
-            capq.names(); os.utime(self.dbp, ns=(0, 0)); self.assertTrue(capq.names())   # a changed input rebuilds
+            self.assertIn(capq.H(MONSTER + "@5"), capq.names())
+            c = sqlite3.connect(self.dbp); c.execute("delete from MonsterVarieties"); c.commit(); c.close()
+            os.utime(self.dbp, ns=(0, 0))
+            self.assertNotIn(capq.H(MONSTER + "@5"), capq.names())   # a changed input rebuilds the names
 
 
 if __name__ == "__main__":
