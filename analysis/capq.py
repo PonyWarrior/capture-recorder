@@ -271,7 +271,9 @@ class Session:
 
     def vt(self, t):
         if self.off is None or t + self.off < 0: return '--:--'   # before OBS started
-        s = t + self.off; return f"{int(s // 60):02d}:{s % 60:06.3f}"
+        mins, rem = divmod(round((t + self.off) * 1000), 60000)
+        sec, msec = divmod(rem, 1000)
+        return f"{mins:02d}:{sec:02d}.{msec:03d}"
 
     def zones(self):
         return zones(self.recs, areas())

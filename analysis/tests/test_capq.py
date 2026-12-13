@@ -62,6 +62,7 @@ class Decoders(unittest.TestCase):
                          {m: f.__name__ for m, f in decoders.DECODERS.items()})
 
     def test_area_info(self):
+        self.assertEqual(decoders.wstr(bytes.fromhex("0001c000f60100"), 0), ("\U0001f600", 7))
         a = decoders.area_info(area_msg(7, 0x1234, 0))
         self.assertEqual((a["instance"], a["area_hash"], a["league"], a["level"]), (7, 0x1234, "Test", 0))
         self.assertEqual(a["stats"], [(5, -1), (1, 3)])
@@ -95,6 +96,8 @@ class Decoders(unittest.TestCase):
         self.assertEqual((f["w"], len(f["items"]), f["rest"]), (12, 1, 0))
 
     def test_ring_and_errors(self):
+        self.assertIsNone(decoders.decode(True, b'\x1d'))
+        self.assertIn("error", decoders.decode(True, msg(0x00c5, b'\x01' + struct.pack('>III', 5, 6, 0x7fffffff))))
         body = b'\x00\x02' + struct.pack('<ii', 100, 200) + b'\x01' + struct.pack('<ffff', 1, 2, 3, 0.5) + struct.pack('<i', 4) + struct.pack('<ff', 1, 0) + b'\x00' + struct.pack('<f', 9)
         r = decoders.effect(msg(0x02d9, b'\xa4\x00' + body))
         self.assertEqual((r["index"], r["x"], r["target"], r["max"]), (2, 100, 2.0, 9.0))
@@ -155,6 +158,10 @@ class Session(unittest.TestCase):
         return out.getvalue()
 
     def test_zones(self):
+        s = capq.Session.__new__(capq.Session)
+        s.off = -2
+        self.assertEqual(s.vt(0.5), "--:--")
+        self.assertEqual(s.vt(61.9999), "01:00.000")
         out = self.run_cli("zones").splitlines()
         self.assertIn("2 part(s), 7 records, video offset 2.0", out[0])
         self.assertEqual(len(out), 3)
