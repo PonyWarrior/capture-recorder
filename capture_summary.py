@@ -81,16 +81,19 @@ LABEL_MAX = 200   # record.ps1's label cap
 MAX_VIDEO_MS = 2 * DAY_MS   # no OBS recording of one session is that long
 
 
-def video_time(obs, ms, t0):
-    """h:mm:ss.mmm into the OBS video of the time t0 + ms, if OBS logged its record start."""
+def video_time(obs, ms, t0, iso=None):
+    """h:mm:ss.mmm into the OBS video of a marker timestamp or t0 + ms."""
     start = next((o.get("record_start") for o in obs if o.get("obs") == "start" and o.get("record_start")), None)
-    off = ms_since(start, at(t0, ms) or "") if start else None
-    lead = ms_since(start, t0) if start else None
+    stamp = iso if t0 is None else (at(t0, ms) if ms is not None else None)
+    off = ms_since(start, stamp) if start and stamp else None
+    lead = ms_since(start, t0) if start and t0 is not None else 0
     # OBS starts within seconds of the recorder; a start a day off or a video time past MAX_VIDEO_MS is a damaged line
     if off is None or off < 0 or off > MAX_VIDEO_MS or lead is None or abs(lead) > DAY_MS:
         return None
-    s = off / 1000
-    return f"{int(s // 3600)}:{int(s % 3600 // 60):02d}:{s % 60:06.3f}"
+    sec, msec = divmod(off, 1000)
+    h, rem = divmod(sec, 3600)
+    minute, sec = divmod(rem, 60)
+    return f"{h}:{minute:02d}:{sec:02d}.{msec:03d}"
 
 
 def markers(base, t0):
@@ -175,7 +178,7 @@ def zone_index(visits, marks, obs, t0):
         if k:
             out[k - 1]["markers"].append(m["marker"])
     for m in marks:
-        m["video"] = video_time(obs, m["t"], t0) if m["t"] is not None else None
+        m["video"] = video_time(obs, m["t"], t0, iso=m.get("time"))
     return out
 
 
