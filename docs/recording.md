@@ -23,8 +23,9 @@ python client_version.py "<path>\PathOfExileSteam.exe"
 ```
 
 `--find` prints the exe's path (exit 0) or why it can't choose (exit 2). The second prints the build as JSON and exits
-0 if it is accepted, 1 if it is newer than every verified build (see
-[Validating a new game version](new-game-version.md)). Both only read files.
+0 if it is accepted, 1 if it is not verified (see [Validating a new game version](new-game-version.md)), 2 if the exe
+can't be read, 4 if the recorder's own `verified-versions.json` can't be read (get a fresh copy of the recorder). Both
+only read files.
 
 Whatever was picked, `run.py` reads the exe of the very process it is about to attach to and checks that build again
 right before attaching.
