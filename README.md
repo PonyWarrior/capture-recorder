@@ -122,7 +122,7 @@ on the instance connection the client's `0x000f` ticket and `0x000e` hello and t
 host, ticket and key, sent on every area change). On a connection whose opening was not seen, every client message and
 those server ids are redacted too (fail-closed).
 
-**Scrubbing** (in place, same length, so messages still parse; characters become `X`). Ids as the official 3.30.0e
+**Scrubbing** (in place, same length, so messages still parse; characters become `X`). Ids as the official 3.30.0f
 client uses them:
 
 | connection, direction, id | what | blanked |
@@ -170,13 +170,14 @@ instructions.
 | `send_locked` | the locked send of one instance message | where each instance message starts |
 
 Hooks only copy bytes into a queue; a 200 ms timer sends batches to run.py, which writes the lines, so the game's
-threads never format anything. Checked on client builds 3.29.3d and 3.30.0e (link time 0x6b0cc6a3).
+threads never format anything. Checked on client builds 3.29.3d, 3.30.0e (link time 0x6b0cc6a3) and 3.30.0f
+(link time 0x6b1bed23).
 
 ## Verified client versions
 
 The scrubbing above is only as good as the message layouts it knows, and a new client build can move or change them.
 So the check is about future releases: the recorder records a build listed in `verified-versions.json` (retail
-3.30.0e, `PathOfExileSteam.exe`, SHA-256 `1569091b…f137`, link time `0x6b0cc6a3`, right now) or any build that is
+3.30.0f, `PathOfExileSteam.exe`, SHA-256 `184eea03…e8aa`, link time `0x6b1bed23`, right now) or any build that is
 not newer than the newest listed one; current and past builds count as verified. When a newer build comes out, the
 launcher and run.py stop with an error naming the build they found and the verified ones, and `check_capture.py`
 says UNVERIFIED for a capture whose header names such a build. There is no override flag: update the recorder, or
