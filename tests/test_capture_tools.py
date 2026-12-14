@@ -1239,9 +1239,8 @@ class ClientVersion(unittest.TestCase):
             client_version.verify(VERIFIED_CLIENT | {"sha256": "ab" * 32, "link_time": None}, [e])
 
     def test_past_builds_accepted(self):
-        # current and past builds count as verified: a 3.29.3d exe (link 0x6af26d5e), the same link time as a
-        # listed entry with another hash; the shipped list
-        for lt in ("0x6af26d5e", VERIFIED_CLIENT["link_time"]):
+        # An unlisted hash is accepted up to and including the newest listed link time.
+        for lt in ("0x6af26d5e", _manifest[-1]["link_time"]):
             old = VERIFIED_CLIENT | {"exe": "Game.exe", "sha256": "cd" * 32, "link_time": lt}
             self.assertEqual(client_version.verify(old), {"game_version": None, "not_newer_than": NEWEST_GAME_VERSION})
         # the newest entry decides, whatever the list's order
