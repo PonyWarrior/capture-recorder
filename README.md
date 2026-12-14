@@ -234,8 +234,9 @@ Steam launch options). If `Proton - Experimental` is not found in your Steam lib
 `umu-run` download Proton (pass `--proton <path>` to pick a local Proton folder instead). When using `--steam-options`,
 clear Path of Exile's Steam Launch Options again once you are done recording so later launches do not keep preloading
 the library. Press **Ctrl-C** before closing the game to flush the final queue, detach the hooks, and leave the game
-running. Output is the same scrubbed JSONL format (starting with the `{"client": ...}` header line, plus sibling `.log`) as
-`frida/run.py`, followed by `check_capture.py`, and the same warning and scrubbing limits above apply.
+running. Output is the same scrubbed JSONL format (starting with the `{"client": ...}` header line, plus sibling `.log`)
+as `frida/run.py`, followed by `check_capture.py` (propagating LEAK / UNVERIFIED / NOLIST exit codes), and the same
+warning and scrubbing limits above apply.
 
 ## Video (OBS)
 

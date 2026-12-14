@@ -60,10 +60,21 @@ def now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def say(message, stream=None):
+    """Write a complete line in one write() so worker and main thread messages cannot interleave on one line."""
+    out = sys.stdout if stream is None else stream
+    out.write(f"{message}\n")
+    out.flush()
+
+
 def gate(exe):
     """Verify `exe` against verified-versions.json and return the capture header dict (home/user path scrubbed)."""
     try:
-        return client_version.check(exe) | {"path": scrub_capture.scrub_local(os.path.realpath(exe))}
+        entries = client_version.load()
+        return client_version.check(exe, entries) | {"path": scrub_capture.scrub_local(os.path.realpath(exe))}
+    except client_version.BadList as exc:   # exit 4, as client_version.py and frida/run.py
+        say(f"{exc}: not attaching", sys.stderr)
+        raise SystemExit(4) from None
     except ModuleNotFoundError as exc:
         if exc.name == "pefile":
             raise SystemExit("pefile is required to verify the client build: pip install pefile")
@@ -104,7 +115,7 @@ def prepare():
     if not all((TOOLS / name).is_file() for name in ("frida-gumjs.h", "libfrida-gumjs.a")):
         name = f"frida-gumjs-devkit-{VERSION}-linux-x86_64.tar.xz"
         url = f"https://github.com/frida/frida/releases/download/{VERSION}/{name}"
-        print(f"[capture] downloading Frida GumJS {VERSION} ...", flush=True)
+        say(f"[capture] downloading Frida GumJS {VERSION} ...")
         with urllib.request.urlopen(url, timeout=120) as response:
             data = response.read()
         if hashlib.sha256(data).hexdigest() != DEVKIT_SHA256:
@@ -186,7 +197,7 @@ class Writer:
             try:
                 scrub_capture.scrub_files([self.path], self.scrubber)
             except Exception as error:
-                print(f"[capture] final scrub failed: {error}", flush=True)
+                say(f"[capture] final scrub failed: {error}")
         return 0 if empty else self.count
 
 
@@ -201,11 +212,13 @@ def recv_exact(connection, size):
 
 
 class Receiver(threading.Thread):
-    def __init__(self, path, writer, redact=True, verify_client=None):
+    def __init__(self, path, writer, verify_client, redact=True):
+        if not callable(verify_client):
+            raise ValueError("verify_client is required")
         super().__init__(daemon=True)
         self.path, self.writer = Path(path), writer
-        self.redact = bool(redact)
         self.verify_client = verify_client
+        self.redact = bool(redact)
         self.client = None
         self.verified_redact = False
         self.stop = threading.Event()
@@ -216,16 +229,19 @@ class Receiver(threading.Thread):
         self.closed = threading.Event()
         self.connection = None
         self.error = None
+        self.exit_code = None
 
     def run(self):
         server = None
         lock = None
+        lock_path = str(self.path) + ".lock"
         locked = False
         pid = None
+        attached = False
         try:
             # Stable socket path (Steam launch options are pasted once): a per-user lock stops two receivers from
             # replacing each other's socket.
-            lock = open(str(self.path) + ".lock", "a")
+            lock = open(lock_path, "a")
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             locked = True
             self.path.unlink(missing_ok=True)
@@ -234,8 +250,8 @@ class Receiver(threading.Thread):
             os.chmod(self.path, 0o600)
             server.listen(1)
             server.settimeout(1)
+            say(f"[capture] waiting for the Proton client on {self.path}")
             self.listening.set()
-            print(f"[capture] waiting for the Proton client on {self.path}", flush=True)
             while not self.stop.is_set():
                 try:
                     connection, _ = server.accept()
@@ -249,17 +265,28 @@ class Receiver(threading.Thread):
                 pid, uid, _ = struct.unpack("3i", creds)
                 if uid != os.getuid():
                     raise RuntimeError("capture stream belongs to another user")
-                if self.verify_client is not None:
-                    try:
-                        self.client = self.verify_client()
-                    except SystemExit as exc:
-                        raise RuntimeError(str(exc))
-                    self.writer.begin(self.client)
+                try:
+                    self.client = self.verify_client()
+                except client_version.BadList as exc:
+                    self.exit_code = 4
+                    say(f"{exc}: not attaching", sys.stderr)
+                    raise RuntimeError(f"{exc}: not attaching")
+                except SystemExit as exc:
+                    if isinstance(exc.code, int):
+                        self.exit_code = exc.code or 1
+                        if self.exit_code == 4:
+                            raise RuntimeError("verified-versions.json could not be read; not attaching")
+                        raise RuntimeError(f"client verification failed (exit {self.exit_code})")
+                    raise RuntimeError(str(exc))
+                if not isinstance(self.client, dict):
+                    raise RuntimeError("verify_client must return a client build header")
+                self.writer.begin(self.client)
                 self.connection = connection
                 self.connected.set()
                 self.send_control({"type": "config", "redact": self.redact})
                 self.writer.log_event({"attached": pid, "time": now()})
-                print(f"[capture] connected from pid {pid}", flush=True)
+                attached = True
+                say(f"[capture] connected from pid {pid}")
                 while True:
                     json_size, binary_size = FRAME.unpack(recv_exact(connection, FRAME.size))
                     if json_size > 64 * 1024 * 1024 or binary_size > 256 * 1024 * 1024:
@@ -268,15 +295,15 @@ class Receiver(threading.Thread):
                     binary = recv_exact(connection, binary_size) if binary_size else b""
                     self.handle(message, binary)
         except EOFError:
-            print("[capture] client stream closed", flush=True)
+            say("[capture] client stream closed")
         except BlockingIOError:
             self.error = RuntimeError("another capture is already running")
-            print("[capture] another capture is already running", flush=True)
+            say("[capture] another capture is already running")
         except Exception as error:
             self.error = error
-            print(f"[capture] receiver stopped: {error}", flush=True)
+            say(f"[capture] receiver stopped: {error}")
         finally:
-            if pid is not None:
+            if attached:
                 detach = {"detached": pid, "time": now()}
                 if not self.stop.is_set() and not self.finished.is_set():
                     detach["reason"] = "client-closed"
@@ -287,6 +314,13 @@ class Receiver(threading.Thread):
             if locked:
                 try:
                     self.path.unlink()
+                except FileNotFoundError:
+                    pass
+                try:
+                    st_fd = os.fstat(lock.fileno())
+                    st_path = os.stat(lock_path)
+                    if (st_fd.st_dev, st_fd.st_ino) == (st_path.st_dev, st_path.st_ino):
+                        os.unlink(lock_path)
                 except FileNotFoundError:
                     pass
             if lock:
@@ -316,21 +350,23 @@ class Receiver(threading.Thread):
             if agent_redact is not self.redact:
                 raise RuntimeError(f"agent redaction mismatch (expected redact={self.redact}, "
                                    f"got {agent_redact!r}); aborting")
-            if self.client and self.client.get("link_time") and payload.get("build_link_time"):
-                want = client_version.link(self.client)
-                got = client_version.link({"link_time": payload.get("build_link_time")})
-                if want is not None and got != want:
-                    raise RuntimeError(f"live client link time {payload.get('build_link_time')} does not match "
-                                       f"verified exe {self.client.get('link_time')}; aborting")
+            raw_lt = payload.get("build_link_time")
+            got = client_version.link({"link_time": raw_lt})
+            if got is None:
+                raise RuntimeError(f"agent recorder message missing valid build_link_time ({raw_lt!r}); aborting")
+            want = client_version.link(self.client)
+            if want is not None and got != want:
+                raise RuntimeError(f"live client link time {raw_lt} does not match "
+                                   f"verified exe {self.client.get('link_time')}; aborting")
             self.verified_redact = True
             hooks = payload.get("hooks") or {}
-            print(f"[capture] agent ready: {payload.get('module')} link {payload.get('build_link_time')}, "
-                  f"{len(hooks)} hooks: {', '.join(hooks)}", flush=True)
+            say(f"[capture] agent ready: {payload.get('module')} link {raw_lt}, "
+                f"{len(hooks)} hooks: {', '.join(hooks)}")
             self.ready.set()
         elif kind == "conn":
-            print(f"[capture] connection {payload.get('conn')} stream {payload.get('stream')}", flush=True)
+            say(f"[capture] connection {payload.get('conn')} stream {payload.get('stream')}")
         elif kind == "error":
-            print(f"[capture] agent error: {payload.get('description') or payload.get('message') or payload}", flush=True)
+            say(f"[capture] agent error: {payload.get('description') or payload.get('message') or payload}")
 
     def send_control(self, message):
         conn = self.connection
@@ -429,7 +465,7 @@ def launch_options(env, library):
     return " ".join(parts) + " %command%"
 
 
-def main():
+def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--exe", help="PathOfExileSteam.exe or its install folder (default: the Steam install)")
     ap.add_argument("--prefix", help="Proton prefix (default: Steam compatdata/238960/pfx)")
@@ -440,7 +476,7 @@ def main():
                     help="print the Steam launch options and wait for the game to start from Steam instead of umu-run")
     ap.add_argument("--start-steam", action="store_true", help="start the Steam client first if it is not running")
     ap.add_argument("--no-check", action="store_true", help="skip check_capture.py at the end")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     # Ask/verify one-time risk consent before detecting, checking, building or touching any files.
     consent.ensure()
@@ -484,7 +520,7 @@ def main():
     if len(str(sock)) >= 100:
         writer.close()
         raise SystemExit("capture socket path is too long")
-    receiver = Receiver(sock, writer, redact=not args.no_redact, verify_client=lambda: gate(str(exe)))
+    receiver = Receiver(sock, writer, verify_client=lambda: gate(str(exe)), redact=not args.no_redact)
     receiver.start()
     receiver.listening.wait(5)
     if receiver.error:
@@ -510,56 +546,78 @@ def main():
     def on_signal(signum, frame):
         stop.set()
 
-    signal.signal(signal.SIGINT, on_signal)
-    signal.signal(signal.SIGTERM, on_signal)
-    print(f"[capture] records: {records}", flush=True)
-    print("[capture] the client is the Steam install; start Steam and log in first if the game asks for it.",
-          flush=True)
+    prev_int = signal.signal(signal.SIGINT, on_signal)
+    prev_term = signal.signal(signal.SIGTERM, on_signal)
+    say(f"[capture] records: {records}")
+    say("[capture] the client is the Steam install; start Steam and log in first if the game asks for it.")
 
     game = None
     check_code = 0
     try:
         if args.steam_options:
-            print("[capture] set Path of Exile -> Properties -> Launch Options to:", flush=True)
-            print("  " + launch_options(env, library), flush=True)
-            print("[capture] then start the game from Steam; Ctrl-C stops the capture and leaves the game.",
-                  flush=True)
+            say("[capture] set Path of Exile -> Properties -> Launch Options to:")
+            say("  " + launch_options(env, library))
+            say("[capture] then start the game from Steam; Ctrl-C stops the capture and leaves the game.")
         else:
             if args.start_steam:
                 if subprocess.run(["pgrep", "-x", "steam"], stdout=subprocess.DEVNULL).returncode != 0:
-                    print("[capture] starting Steam ...", flush=True)
+                    say("[capture] starting Steam ...")
                     subprocess.Popen(["steam"], env=os.environ.copy(), start_new_session=True)
                     time.sleep(8)
             umu = shutil.which("umu-run")
             if not umu:
                 raise SystemExit("umu-run was not found; install umu-launcher or use --steam-options")
-            print(f"[capture] starting the client under Proton ({proton}) ...", flush=True)
+            say(f"[capture] starting the client under Proton ({proton}) ...")
             game = subprocess.Popen([umu, str(exe)], env=env, cwd=str(exe.parent), start_new_session=True)
 
         while not stop.is_set():
             if game is not None and game.poll() is not None:
-                print(f"[capture] the client exited (status {game.returncode})", flush=True)
+                say(f"[capture] the client exited (status {game.returncode})")
                 break
             if receiver.closed.is_set():
                 break
             time.sleep(0.2)
     finally:
+        signal.signal(signal.SIGINT, prev_int)
+        signal.signal(signal.SIGTERM, prev_term)
         receiver.finish()
         count = writer.close()
         if not args.no_check and not args.no_redact and count:
-            print("[capture] checking the capture ...", flush=True)
+            say("[capture] checking the capture ...")
             check_code = subprocess.run([sys.executable, str(ROOT / "check_capture.py"), str(records)]).returncode
             if check_code == 1:
-                print("[capture] WARNING: check_capture.py reported a LEAK — do not share this capture.", flush=True)
+                say("[capture] WARNING: check_capture.py reported a LEAK — do not share this capture.")
+            elif check_code == 4:
+                say("[capture] WARNING: check_capture.py reported NOLIST — verified-versions.json could not be "
+                    "read, so the client build was not checked; do not use or share this capture.")
             elif check_code == 3:
-                print("[capture] WARNING: check_capture.py reported UNVERIFIED — do not use or share this capture.",
-                      flush=True)
-        print(f"[capture] {count} records in {records}" if count else "[capture] no records were written", flush=True)
+                say("[capture] WARNING: check_capture.py reported UNVERIFIED — do not use or share this capture.")
+            elif check_code not in (0, 2):
+                say(f"[capture] WARNING: check_capture.py failed (exit {check_code}) — do not share this capture.")
+        say(f"[capture] {count} records in {records}" if count else "[capture] no records were written")
         if game is not None and game.poll() is None:
-            print("[capture] the game is still running; close it when you are done.", flush=True)
+            say("[capture] the game is still running; close it when you are done.")
+    if check_code == 1:
         if receiver.error:
-            raise SystemExit(str(receiver.error))
-    return check_code if check_code in (1, 3) else 0
+            say(str(receiver.error), sys.stderr)
+        return 1
+    if check_code == 4:
+        if receiver.error:
+            say(str(receiver.error), sys.stderr)
+        return 4
+    if check_code == 3:
+        if receiver.error:
+            say(str(receiver.error), sys.stderr)
+        return 3
+    if check_code not in (0, 2):
+        if receiver.error:
+            say(str(receiver.error), sys.stderr)
+        return check_code
+    if receiver.error:
+        if receiver.exit_code is not None:
+            return receiver.exit_code
+        raise SystemExit(str(receiver.error))
+    return 0
 
 
 if __name__ == "__main__":

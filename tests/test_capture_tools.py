@@ -1720,8 +1720,39 @@ class Proton(unittest.TestCase):
                                                                                         "link_time": "0x6af26d5e"}
             with unittest.mock.patch.object(client_version, "identify", lambda p: dict(old)):
                 hdr = pc.gate(str(exe))
-            self.assertEqual(hdr["not_newer_than"], "3.30.0e")
+            self.assertEqual(hdr["not_newer_than"], client_version.load()[-1]["game_version"])
             self.assertEqual(hdr["path"], scrub_capture.scrub_local(os.path.realpath(exe)))
+
+    def test_bad_list_at_startup(self):
+        pc = self._mod()
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "PathOfExileSteam.exe"
+            exe.write_bytes(b"MZ")
+            records = Path(d) / "out.jsonl"
+            for name, content in (("missing.json", None), ("broken.json", b"{not json")):
+                bad = Path(d) / name
+                if content is not None:
+                    bad.write_bytes(content)
+                err = io.StringIO()
+                with (unittest.mock.patch.object(client_version, "VERIFIED", bad),
+                      contextlib.redirect_stderr(err)):
+                    with self.assertRaises(SystemExit) as cm:
+                        pc.gate(str(exe))
+                self.assertEqual(cm.exception.code, 4, name)
+                self.assertIn(name, err.getvalue())
+                self.assertIn("not attaching", err.getvalue())
+                # Full main() startup path must also exit 4 without calling prepare() or creating records.
+                err2 = io.StringIO()
+                out2 = io.StringIO()
+                with (unittest.mock.patch.object(client_version, "VERIFIED", bad),
+                      unittest.mock.patch.object(pc, "prepare", side_effect=AssertionError("prepare called")),
+                      contextlib.redirect_stdout(out2), contextlib.redirect_stderr(err2)):
+                    with self.assertRaises(SystemExit) as cm2:
+                        pc.main(["--exe", str(exe), "--records", str(records), "--steam-options"])
+                self.assertEqual(cm2.exception.code, 4, name)
+                self.assertIn(name, err2.getvalue())
+                self.assertNotIn("Traceback", err2.getvalue())
+                self.assertFalse(records.exists())
 
     def test_steam_discovery_and_launch_options(self):
         pc = self._mod()
@@ -1782,28 +1813,33 @@ class Proton(unittest.TestCase):
         pc = self._mod()
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stdout(io.StringIO()):
             sock_path = Path(d) / "cap.sock"
+            lock_path = Path(str(sock_path) + ".lock")
             cap = Path(d) / "proton-test.jsonl"
             writer = pc.Writer(cap, scrub_capture.Scrubber())
+            # verify_client is required by construction (rules out header-less captures)
+            with self.assertRaises(ValueError):
+                pc.Receiver(sock_path, writer, verify_client=None)
             rec1 = pc.Receiver(sock_path, writer, verify_client=lambda: dict(VERIFIED_CLIENT))
             rec1.start()
             self.assertTrue(rec1.listening.wait(3))
             self.assertIsNone(rec1.error)
-            # A second receiver must fail on flock without unlinking rec1's live socket.
+            # A second receiver must fail on flock without unlinking rec1's live socket or lock file.
             cap2 = Path(d) / "proton-test-2.jsonl"
             writer2 = pc.Writer(cap2, None)
-            rec2 = pc.Receiver(sock_path, writer2)
+            rec2 = pc.Receiver(sock_path, writer2, verify_client=lambda: dict(VERIFIED_CLIENT))
             rec2.start()
             self.assertTrue(rec2.closed.wait(3))
             self.assertIsNotNone(rec2.error)
             self.assertTrue(sock_path.exists())
+            self.assertTrue(lock_path.exists())
             writer2.close()
             # Connect a fake agent over AF_UNIX and send recorder + records + handle finish control.
             cli = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
             cli.connect(str(sock_path))
 
-            def send_frame(obj, binary=b""):
+            def send_frame(sock, obj, binary=b""):
                 body = json.dumps(obj).encode()
-                cli.sendall(struct.pack("<II", len(body), len(binary)) + body + binary)
+                sock.sendall(struct.pack("<II", len(body), len(binary)) + body + binary)
 
             def read_control(sock):
                 (n,) = struct.unpack("<I", pc.recv_exact(sock, 4))
@@ -1811,10 +1847,11 @@ class Proton(unittest.TestCase):
 
             # Receiver must send initial config before agent sends recorder/records.
             self.assertEqual(read_control(cli), {"type": "config", "redact": True})
-            send_frame({"type": "send", "payload": {"type": "recorder", "t0": "2026-12-10T10:00:00.000Z",
-                                                    "module": "PathOfExileSteam.exe", "build_link_time": "0x6b0cc6a3",
-                                                    "redact": True, "hooks": {}}})
-            send_frame({"type": "send", "payload": {"type": "records", "records": [
+            send_frame(cli, {"type": "send", "payload": {"type": "recorder", "t0": "2026-12-10T10:00:00.000Z",
+                                                         "module": "PathOfExileSteam.exe",
+                                                         "build_link_time": VERIFIED_CLIENT["link_time"],
+                                                         "redact": True, "hooks": {}}})
+            send_frame(cli, {"type": "send", "payload": {"type": "records", "records": [
                 {"seq": 0, "t": 1, "dir": "C2S", "conn": 1, "len": 4, "kept": 2, "framed": "flush"},
             ]}}, b"\x00\x02")
             self.assertTrue(rec1.ready.wait(3))
@@ -1822,7 +1859,7 @@ class Proton(unittest.TestCase):
             def respond_finish():
                 ctrl = read_control(cli)
                 if ctrl.get("type") == "finish":
-                    send_frame({"type": "send", "payload": {"type": "finished", "seq": 1}})
+                    send_frame(cli, {"type": "send", "payload": {"type": "finished", "seq": 1}})
 
             t = threading.Thread(target=respond_finish, daemon=True)
             t.start()
@@ -1830,6 +1867,8 @@ class Proton(unittest.TestCase):
             t.join(3)
             cli.close()
             self.assertTrue(rec1.finished.is_set())
+            self.assertFalse(sock_path.exists())
+            self.assertFalse(lock_path.exists())
             self.assertEqual(writer.close(), 1)
             self.assertEqual(scrub_capture.header(cap), VERIFIED_CLIENT)
             log_lines = [json.loads(x) for x in cap.with_suffix(".log").read_text(encoding="utf-8").splitlines()]
@@ -1840,14 +1879,13 @@ class Proton(unittest.TestCase):
             # Mismatched agent redaction must abort before writing any records.
             cap_bad = Path(d) / "proton-bad.jsonl"
             w_bad = pc.Writer(cap_bad, scrub_capture.Scrubber())
-            rec_bad = pc.Receiver(sock_path, w_bad, redact=True, verify_client=lambda: dict(VERIFIED_CLIENT))
+            rec_bad = pc.Receiver(sock_path, w_bad, verify_client=lambda: dict(VERIFIED_CLIENT), redact=True)
             rec_bad.start()
             self.assertTrue(rec_bad.listening.wait(3))
             cli2 = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
             cli2.connect(str(sock_path))
             self.assertEqual(read_control(cli2), {"type": "config", "redact": True})
-            body = json.dumps({"type": "send", "payload": {"type": "recorder", "redact": False, "hooks": {}}}).encode()
-            cli2.sendall(struct.pack("<II", len(body), 0) + body)
+            send_frame(cli2, {"type": "send", "payload": {"type": "recorder", "redact": False, "hooks": {}}})
             self.assertTrue(rec_bad.closed.wait(3))
             cli2.close()
             self.assertIsNotNone(rec_bad.error)
@@ -1855,24 +1893,187 @@ class Proton(unittest.TestCase):
             self.assertEqual(w_bad.close(), 0)
             self.assertFalse(cap_bad.exists())
 
-            # Mismatched live build_link_time vs verified exe must also abort before writing any records.
-            cap_lt = Path(d) / "proton-bad-lt.jsonl"
-            w_lt = pc.Writer(cap_lt, scrub_capture.Scrubber())
-            rec_lt = pc.Receiver(sock_path, w_lt, redact=True, verify_client=lambda: dict(VERIFIED_CLIENT))
-            rec_lt.start()
-            self.assertTrue(rec_lt.listening.wait(3))
-            cli3 = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
-            cli3.connect(str(sock_path))
-            self.assertEqual(read_control(cli3), {"type": "config", "redact": True})
-            body3 = json.dumps({"type": "send", "payload": {
-                "type": "recorder", "redact": True, "build_link_time": "0x6c000000", "hooks": {}}}).encode()
-            cli3.sendall(struct.pack("<II", len(body3), 0) + body3)
-            self.assertTrue(rec_lt.closed.wait(3))
-            cli3.close()
-            self.assertIsNotNone(rec_lt.error)
-            self.assertIn("does not match verified exe", str(rec_lt.error))
-            self.assertEqual(w_lt.close(), 0)
-            self.assertFalse(cap_lt.exists())
+            # Missing/zero or mismatched live build_link_time must also abort before writing any records.
+            for label, payload_lt, expect in (
+                ("missing", None, "missing valid build_link_time"),
+                ("zero", "0x0", "missing valid build_link_time"),
+                ("mismatch", "0x6c000000", "does not match verified exe"),
+            ):
+                cap_lt = Path(d) / f"proton-bad-lt-{label}.jsonl"
+                w_lt = pc.Writer(cap_lt, scrub_capture.Scrubber())
+                rec_lt = pc.Receiver(sock_path, w_lt, verify_client=lambda: dict(VERIFIED_CLIENT), redact=True)
+                rec_lt.start()
+                self.assertTrue(rec_lt.listening.wait(3))
+                cli3 = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
+                cli3.connect(str(sock_path))
+                self.assertEqual(read_control(cli3), {"type": "config", "redact": True})
+                msg = {"type": "recorder", "redact": True, "hooks": {}}
+                if payload_lt is not None:
+                    msg["build_link_time"] = payload_lt
+                send_frame(cli3, {"type": "send", "payload": msg})
+                self.assertTrue(rec_lt.closed.wait(3))
+                cli3.close()
+                self.assertIsNotNone(rec_lt.error, label)
+                self.assertIn(expect, str(rec_lt.error), label)
+                self.assertEqual(w_lt.close(), 0, label)
+                self.assertFalse(cap_lt.exists(), label)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux AF_UNIX/SO_PEERCRED only")
+    def test_bad_list_on_connect_and_final_check_exit_codes(self):
+        import socket as sockmod
+        import struct
+        pc = self._mod()
+        orig_list = (SCRIPTS / "verified-versions.json").read_text(encoding="utf-8")
+
+        def read_control(sock):
+            (n,) = struct.unpack("<I", pc.recv_exact(sock, 4))
+            return json.loads(pc.recv_exact(sock, n))
+
+        def send_frame(sock, obj, binary=b""):
+            body = json.dumps(obj).encode()
+            sock.sendall(struct.pack("<II", len(body), len(binary)) + body + binary)
+
+        def connect_sock(path, deadline=5.0):
+            end = time.monotonic() + deadline
+            while time.monotonic() < end:
+                cli = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
+                try:
+                    cli.connect(str(path))
+                    return cli
+                except (FileNotFoundError, ConnectionRefusedError):
+                    cli.close()
+                    time.sleep(0.05)
+            raise TimeoutError(f"timed out waiting for {path}")
+
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d) / "PathOfExileSteam.exe"
+            exe.write_bytes(b"MZ")
+            fake_so = Path(d) / "proton-recorder.so"
+            fake_so.write_bytes(b"ELF")
+            ident = {k: v for k, v in VERIFIED_CLIENT.items() if k != "game_version"}
+
+            # 1. Direct BadList from verify_client on connect sets exit_code=4 and closes before config.
+            sock_direct = Path(d) / "direct.sock"
+            cap_direct = Path(d) / "direct.jsonl"
+            w_direct = pc.Writer(cap_direct, scrub_capture.Scrubber())
+            err_direct = io.StringIO()
+
+            def raise_badlist():
+                raise client_version.BadList("verified-versions.json: unreadable")
+
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err_direct):
+                rec_d = pc.Receiver(sock_direct, w_direct, verify_client=raise_badlist)
+                rec_d.start()
+                self.assertTrue(rec_d.listening.wait(3))
+                cli_d = sockmod.socket(sockmod.AF_UNIX, sockmod.SOCK_STREAM)
+                cli_d.connect(str(sock_direct))
+                with self.assertRaises(EOFError):
+                    read_control(cli_d)
+                cli_d.close()
+                self.assertTrue(rec_d.closed.wait(3))
+            self.assertEqual(rec_d.exit_code, 4)
+            self.assertIn("verified-versions.json: unreadable", err_direct.getvalue())
+            self.assertEqual(w_direct.close(), 0)
+            self.assertFalse(cap_direct.exists())
+            self.assertFalse(cap_direct.with_suffix(".log").exists())
+
+            # 2. End-to-end main(): valid at startup, verified-versions.json breaks before client connects -> exit 4.
+            tmp_root = Path(d) / "tmp-connect"
+            tmp_root.mkdir()
+            vlist = Path(d) / "verified-connect.json"
+            vlist.write_text(orig_list, encoding="utf-8")
+            rec_conn = Path(d) / "connect-badlist.jsonl"
+            sock_conn = tmp_root / f"capture-poe-{os.getuid()}" / "capture.sock"
+            client_eof = []
+
+            def connect_after_break():
+                # Wait until socket exists (past startup gate()), then break verified-versions.json before connecting.
+                end = time.monotonic() + 5.0
+                while time.monotonic() < end and not sock_conn.exists():
+                    time.sleep(0.05)
+                vlist.write_text("{broken", encoding="utf-8")
+                cli = connect_sock(sock_conn)
+                try:
+                    try:
+                        read_control(cli)
+                    except EOFError:
+                        client_eof.append(True)
+                finally:
+                    cli.close()
+
+            t = threading.Thread(target=connect_after_break, daemon=True)
+            t.start()
+            out, err = io.StringIO(), io.StringIO()
+            with (unittest.mock.patch.object(client_version, "VERIFIED", vlist),
+                  unittest.mock.patch.object(client_version, "identify", lambda p: dict(ident)),
+                  unittest.mock.patch.object(pc, "prepare", lambda: fake_so),
+                  unittest.mock.patch.object(tempfile, "gettempdir", lambda: str(tmp_root)),
+                  contextlib.redirect_stdout(out), contextlib.redirect_stderr(err)):
+                rc = pc.main(["--exe", str(exe), "--records", str(rec_conn), "--steam-options"])
+            t.join(5)
+            self.assertEqual(rc, 4)
+            self.assertEqual(client_eof, [True])
+            self.assertIn("verified-connect.json", err.getvalue())
+            self.assertFalse(rec_conn.exists())
+            self.assertFalse(rec_conn.with_suffix(".log").exists())
+            self.assertFalse(sock_conn.exists())
+            self.assertFalse(Path(str(sock_conn) + ".lock").exists())
+
+            # 3. End-to-end main(): final check_capture.py exit codes (4 NOLIST, 1 LEAK, 3 UNVERIFIED, 2 WAIT, 0 OK).
+            for check_rc, expect_rc, expect_out in (
+                (4, 4, ("NOLIST", "do not use or share")),
+                (1, 1, ("LEAK", "do not share")),
+                (3, 3, ("UNVERIFIED", "do not use or share")),
+                (2, 0, ()),
+                (0, 0, ()),
+                (5, 5, ("exit 5", "do not share")),
+            ):
+                tmp_c = Path(d) / f"tmp-check-{check_rc}"
+                tmp_c.mkdir()
+                vlist_c = Path(d) / f"verified-check-{check_rc}.json"
+                vlist_c.write_text(orig_list, encoding="utf-8")
+                rec_c = Path(d) / f"check-{check_rc}.jsonl"
+                sock_c = tmp_c / f"capture-poe-{os.getuid()}" / "capture.sock"
+
+                def send_one_and_close(sp=sock_c):
+                    cli = connect_sock(sp)
+                    try:
+                        self.assertEqual(read_control(cli), {"type": "config", "redact": True})
+                        send_frame(cli, {"type": "send", "payload": {
+                            "type": "recorder", "t0": "2026-12-10T10:00:00.000Z", "module": "PathOfExileSteam.exe",
+                            "build_link_time": VERIFIED_CLIENT["link_time"], "redact": True, "hooks": {}}})
+                        send_frame(cli, {"type": "send", "payload": {"type": "records", "records": [
+                            {"seq": 0, "t": 1, "dir": "C2S", "conn": 1, "len": 4, "kept": 2, "framed": "flush"},
+                        ]}}, b"\x00\x02")
+                    finally:
+                        cli.close()
+
+                def fake_run(cmd, *a, _rc=check_rc, **kw):
+                    # Verify real check_capture.py returns 4 (NOLIST) when verified-versions.json is broken.
+                    if _rc == 4 and len(cmd) >= 3 and Path(cmd[1]).name == "check_capture.py":
+                        vlist_c.write_text("{broken", encoding="utf-8")
+                        with unittest.mock.patch.object(client_version, "VERIFIED", vlist_c):
+                            real_res = check_capture.check_path(cmd[2])
+                        self.assertEqual(check_capture.status(real_res), 4)
+                        return types.SimpleNamespace(returncode=check_capture.status(real_res))
+                    return types.SimpleNamespace(returncode=_rc)
+
+                tc = threading.Thread(target=send_one_and_close, daemon=True)
+                tc.start()
+                out_c, err_c = io.StringIO(), io.StringIO()
+                with (unittest.mock.patch.object(client_version, "VERIFIED", vlist_c),
+                      unittest.mock.patch.object(client_version, "identify", lambda p: dict(ident)),
+                      unittest.mock.patch.object(pc, "prepare", lambda: fake_so),
+                      unittest.mock.patch.object(tempfile, "gettempdir", lambda: str(tmp_c)),
+                      unittest.mock.patch.object(subprocess, "run", fake_run),
+                      contextlib.redirect_stdout(out_c), contextlib.redirect_stderr(err_c)):
+                    got_rc = pc.main(["--exe", str(exe), "--records", str(rec_c), "--steam-options"])
+                tc.join(5)
+                self.assertEqual(got_rc, expect_rc, f"check_rc={check_rc}")
+                for needle in expect_out:
+                    self.assertIn(needle, out_c.getvalue(), f"check_rc={check_rc}")
+                self.assertFalse(sock_c.exists(), f"check_rc={check_rc}")
+                self.assertFalse(Path(str(sock_c) + ".lock").exists(), f"check_rc={check_rc}")
 
 
 class Recorder(unittest.TestCase):
