@@ -53,10 +53,12 @@ def w(s):
     return len(s).to_bytes(2, "big") + wstr_bytes(s)
 
 
+# the shipped verified list (entries are oldest first), loaded once for both fixtures
+_manifest = client_version.load()
 # the capture header run.py writes: a build listed in verified-versions.json
-VERIFIED_CLIENT = {k: client_version.load()[0][k] for k in ("game_version", "exe", "size", "file_version", "link_time", "sha256")}
-# the shipped list's newest (entries are oldest first): decides which builds count as past builds
-NEWEST_GAME_VERSION = client_version.load()[-1]["game_version"]
+VERIFIED_CLIENT = {k: _manifest[0][k] for k in ("game_version", "exe", "size", "file_version", "link_time", "sha256")}
+# the shipped list's newest: decides which builds count as past builds
+NEWEST_GAME_VERSION = _manifest[-1]["game_version"]
 
 
 def write_jsonl(path, recs, client=VERIFIED_CLIENT):
@@ -1247,7 +1249,7 @@ class ClientVersion(unittest.TestCase):
                                    "verified": "2026-12-08"}
         e = VERIFIED_CLIENT | {"verified": "2026-12-11"}
         mid = VERIFIED_CLIENT | {"sha256": "cd" * 32, "link_time": "0x6b000000"}
-        self.assertEqual(client_version.verify(mid, [e, older])["not_newer_than"], "3.30.0e")
+        self.assertEqual(client_version.verify(mid, [e, older])["not_newer_than"], VERIFIED_CLIENT["game_version"])
         with self.assertRaises(client_version.NotVerified):
             client_version.verify(mid, [older])
         # run.py records it, with the header saying which verified build it is not newer than
@@ -1373,7 +1375,7 @@ class ClientVersion(unittest.TestCase):
               rec(4, 2, "C2S", b"\x00\x0e", kept=True), rec(5, 2, "S2C", b"\x12\x34\xaa"), rec(6, 2, "C2S", b"\x01\x00\xbb"),
               rec(7, 2, "S2C", b"\x00\x27", kept=True), rec(8, 3, "C2S", b"\x00\x0f", kept=True)]
         f = Path(self.dir.name) / "capture-v.jsonl"
-        cases = [(VERIFIED_CLIENT, 0, "OK client build verified: 3.30.0e"),
+        cases = [(VERIFIED_CLIENT, 0, "OK client build verified: " + VERIFIED_CLIENT["game_version"]),
                  (None, 0, "OK no client build in the capture header (recorded before the version check: a past build)"),
                  (VERIFIED_CLIENT | {"sha256": "ef" * 32, "link_time": "0x6af26d5e"}, 0,
                   "OK client build not newer than verified " + NEWEST_GAME_VERSION),
