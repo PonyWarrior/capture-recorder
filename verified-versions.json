@@ -20,26 +20,6 @@
     "instance C2S": ["0x0015", "0x02dd", "any id but 0x001b that starts with a text"],
     "instance S2C": ["0x0017", "0x00ad", "0x00cf", "0x0150", "0x02cb"]
    }
-  },
-  {
-   "game_version": "3.30.0f",
-   "exe": "PathOfExileSteam.exe",
-   "file_version": null,
-   "size": 79970136,
-   "link_time": "0x6b1bed23",
-   "sha256": "184eea031b6afad671ced32cf037ce248d94ecbf2e451fef223b9d6a7283e8aa",
-   "verified": "2026-12-14",
-   "redacted": {
-    "login C2S": "all",
-    "login S2C": ["0x0004", "0x0016"],
-    "instance C2S": ["0x000e", "0x000f"],
-    "instance S2C": ["0x0027"]
-   },
-   "scrubbed": {
-    "login S2C": ["0x0017"],
-    "instance C2S": ["0x0015", "0x02dd", "any id but 0x001b that starts with a text"],
-    "instance S2C": ["0x0017", "0x00ad", "0x00cf", "0x0150", "0x02cb"]
-   }
   }
  ]
 }
