@@ -316,6 +316,324 @@ class Scrub(unittest.TestCase):
             with self.assertRaises(json.JSONDecodeError):
                 list(scrub_capture.records(p))
 
+    def test_hideout_owner_item_notes_and_trade_tokens(self):
+        # Purely synthetic fixtures covering version-aware 3.30 & 3.29 privacy layouts, structural Base 0x10 notes
+        # (including 1-char, custom, nested skin-transfer & malformed), Unicode scalars/accounts/notes, short signed
+        # JWTs, kept/scrubbed bypass rejection, split sessions, .timeline.txt hex and live Records.close() markers.
+        mk = lambda seq, conn, d, b, framed="send", kept=False: rec(seq, conn, d, b, framed=framed, kept=kept)
+        w32 = lambda s: (len(s.encode("utf-16-le")) // 2).to_bytes(4, "little") + s.encode("utf-16-le")
+
+        def make_item_payload(note=None, nested_skin=None, corrupt_note_len=None):
+            bf = (0x10 if (note is not None or corrupt_note_len is not None) else 0) | (0x40 if nested_skin else 0)
+            out = bytearray(b"\x11\x22\x33\x44\x00\x00\x05\x00\x00\x00" + bf.to_bytes(2, "little") + b"\x00")
+            if corrupt_note_len is not None:
+                out += corrupt_note_len.to_bytes(4, "little") + b"A\x00"
+            elif note is not None:
+                out += w32(note)
+            if nested_skin is not None:
+                out += nested_skin
+            return bytes(out)
+
+        def make_inv_change(op, items):
+            out = bytearray(op.to_bytes(2, "big") + b"\x00" + (1).to_bytes(4, "big") + (1).to_bytes(4, "big") + (0).to_bytes(4, "big"))
+            out += len(items).to_bytes(4, "big")
+            for idx, payload in enumerate(items, 1):
+                out += idx.to_bytes(4, "big") + bytes([0, 0]) + len(payload).to_bytes(2, "big") + payload
+            out += b"\x00"
+            return bytes(out)
+
+        def make_add_inv(op, items):
+            out = bytearray(op.to_bytes(2, "big") + b"\x00" + (2).to_bytes(4, "big") + b"\x00\x01\x0c\x05\x00")
+            out += bytes([len(items)])
+            for idx, payload in enumerate(items, 1):
+                out += idx.to_bytes(4, "big") + bytes([0, 0]) + len(payload).to_bytes(2, "big") + payload
+            out += b"\x00\x00"
+            return bytes(out)
+
+        fake_jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJmYWtlMTIzIn0.c2lnbmF0dXJlMTIzNDU"
+        short_jwt = "eyJhbGciOiJIUzI1NiJ9.e30.c2lnMTIzNDU"   # short payload ("{}") signed JWT
+        base_330 = [
+            mk(0, 1, "C2S", b"\x00\x02", "flush", kept=True),
+            mk(1, 1, "S2C", b"\x00\x04", kept=True),
+            mk(2, 1, "S2C", b"\x00\x16", kept=True),
+            mk(3, 2, "C2S", b"\x00\x0f", kept=True),
+            mk(4, 2, "C2S", b"\x00\x0e", kept=True),
+            mk(5, 2, "C2S", b"\x00\x1b\x00"),
+            mk(6, 2, "S2C", b"\x00\x11"),
+            mk(7, 2, "S2C", b"\x00\x27", kept=True),
+            mk(8, 3, "C2S", b"\x00\x0f", kept=True),
+        ]
+        # 1. 3.30 Hideout owner (empty, ASCII, Unicode, malformed surrogate & >0x10FFFF fail-closed)
+        owner_empty = mk(20, 2, "S2C", b"\x00\xac\x00\x00")
+        owner_ascii = mk(21, 2, "S2C", b"\x00\xac" + w("FakeHost#9012"))
+        owner_uni = mk(22, 2, "S2C", b"\x00\xac" + w("Игрок#4321"))
+        owner_bad_surr = mk(23, 2, "S2C", b"\x00\xac\x00\x01\x80\x00\xd8")              # lone UTF-16 surrogate -> fail-closed
+        owner_bad_hi = mk(24, 2, "S2C", b"\x00\xac\x00\x01\xc0\x01\x00\x11\x00")        # >0x10FFFF -> fail-closed
+        owner_echo = mk(25, 2, "S2C", b"\x00\x99" + "visit FakeHost and Игрок".encode("utf-8") + wstr_bytes("Игрок"))
+        # 2. 3.30 Item notes: 0x01af, 0x01ae, short 2-char note ("1c" must NOT corrupt 7B tick!), emoji note, 3.30 2B 0x01a2 kept
+        note_list_330 = mk(30, 2, "C2S", b"\x01\xaf\x00\x00\x00\x00\x24" + w("~b/o 7 divine") + b"\x00\x00\x07\x00\x12\x34")
+        note_short = mk(31, 2, "C2S", b"\x01\xae\x00\x00\x00\x01\x00\x00\x00\x02" + w("1c"))
+        note_emoji = mk(32, 2, "C2S", b"\x01\xae\x00\x00\x00\x01\x00\x00\x00\x03" + w("🔥 sale note"))
+        tick_with_1c = mk(33, 2, "C2S", b"\x00\x1b\x00\x31\x63\x00\x01")   # contains bytes b"1c": MUST stay untouched!
+        keep_2b_1a2 = mk(34, 2, "C2S", b"\x01\xa2")
+        note_bad = mk(35, 2, "C2S", b"\x01\xaf\x00\x00\x00\x00\x01\x00\x20short")
+        # Structural Base 0x10 notes in 0x00c5 & 0x00c6: custom unlearned note, 1-char note, nested skin note, malformed note len
+        nested_skin = make_item_payload(note="hidden skin note")
+        inv_c5 = mk(36, 2, "S2C", make_inv_change(0x00C5, [
+            make_item_payload(note="arbitrary unlearned custom note"),
+            make_item_payload(note="Z"),
+            make_item_payload(note="outer note", nested_skin=nested_skin),
+        ]))
+        inv_c6 = mk(37, 2, "S2C", make_add_inv(0x00C6, [make_item_payload(note="🔥 sale note")]))
+        inv_c5_bad = mk(38, 2, "S2C", make_inv_change(0x00C5, [make_item_payload(corrupt_note_len=999)]))
+        # 3. Complete 3.30 Trade Market family: 0x01ed/0x01ee, 0x01ef, 0x01f4, 0x01f5, 0x01f2, 3-byte truncated 0x01ef
+        tm_open_c = mk(40, 2, "C2S", b"\x01\xed\x00\x00\x00\x00\x03")
+        tm_open_s = mk(41, 2, "S2C", b"\x01\xee\x00\x00\x00\x00\x03opaque-secret-body")
+        tm_search_3b = mk(42, 2, "C2S", b"\x01\xef\xaa")   # 3-byte truncated request -> fail-closed from byte 2
+        tm_f4_s = mk(43, 2, "S2C", b"\x01\xf4\x00\x00\x00\x00\x06{\"whisper\":\"secret\"}")
+        tm_visit = mk(44, 2, "C2S", b"\x01\xf5\x00\x00\x00\x00\x08\x00\x43" + fake_jwt.encode("ascii") + b"\x00")
+        tm_reply = mk(45, 2, "S2C", b"\x01\xf2\x00\x00\x00\x00\x05\x40{\"account\":\"SellerOne#7788\",\"tok\":\"" + short_jwt.encode("ascii") + b"\"}")
+        seller_echo = mk(46, 2, "S2C", b"\x00\x99" + b"hi SellerOne")
+        # 4. Short signed JWT & Unicode account tag in UTF-16LE/BE & compact WStr
+        raw_tok_uni = mk(50, 2, "S2C", b"\x00\x98" + short_jwt.encode("utf-16-le") + "Café#5678".encode("utf-16-be"))
+
+        recs = copy.deepcopy(base_330 + [
+            owner_empty, owner_ascii, owner_uni, owner_bad_surr, owner_bad_hi, owner_echo,
+            note_list_330, note_short, note_emoji, tick_with_1c, keep_2b_1a2, note_bad,
+            inv_c5, inv_c6, inv_c5_bad,
+            tm_open_c, tm_open_s, tm_search_3b, tm_f4_s, tm_visit, tm_reply, seller_echo, raw_tok_uni,
+        ])
+        before_lens = [len(bytes.fromhex(r["hex"])) for r in recs]
+
+        pre = check_capture.check(recs)
+        pre_leaks = [t for st, t in pre if st == "LEAK"]
+        self.assertTrue(any("token pattern" in t for t in pre_leaks), pre_leaks)
+        self.assertTrue(any("account tag" in t for t in pre_leaks), pre_leaks)
+        self.assertTrue(any("nested inventory Base 0x10" in t for t in pre_leaks), pre_leaks)
+        self.assertTrue(any("hideout owner" in t for t in pre_leaks), pre_leaks)
+        self.assertTrue(any("trade market" in t for t in pre_leaks), pre_leaks)
+
+        s = scrub_capture.Scrubber()
+        s.scrub_all(recs)
+        by_seq = {r["seq"]: r for r in recs}
+        self.assertEqual([len(bytes.fromhex(r["hex"])) for r in recs], before_lens)
+        blob = b"".join(bytes.fromhex(r["hex"]) for r in recs)
+        for secret in ("FakeHost", "9012", "Игрок", "4321", "SellerOne", "7788", "Café", "5678",
+                       "~b/o 7 divine", "arbitrary unlearned custom note", "hidden skin note",
+                       "outer note", "🔥 sale note", fake_jwt, short_jwt):
+            for enc in (secret.encode("utf-8"), secret.encode("utf-16-le"), secret.encode("utf-16-be"), wstr_bytes(secret)):
+                self.assertNotIn(enc, blob, (secret, enc))
+        # Verify 1-char note "Z" inside Base 0x10 was blanked to "X"
+        self.assertNotIn(b"\x01\x00\x00\x00Z\x00", bytes.fromhex(by_seq[36]["hex"]))
+        self.assertIn(b"\x01\x00\x00\x00X\x00", bytes.fromhex(by_seq[36]["hex"]))
+        # Verify short note "1c" did NOT corrupt 7-byte tick, and empty 0x00ac + 2B 0x01a2 stayed untouched
+        for seq, orig in ((20, owner_empty), (33, tick_with_1c), (34, keep_2b_1a2), (40, tm_open_c)):
+            self.assertEqual(by_seq[seq]["hex"], orig["hex"])
+            self.assertNotIn("scrubbed", by_seq[seq])
+        # Malformed records failed closed to zeros after opcode
+        self.assertEqual(bytes.fromhex(by_seq[23]["hex"]), b"\x00\xac" + bytes(5))
+        self.assertEqual(bytes.fromhex(by_seq[24]["hex"]), b"\x00\xac" + bytes(7))
+        self.assertEqual(bytes.fromhex(by_seq[35]["hex"]), b"\x01\xaf" + bytes(12))
+        self.assertEqual(bytes.fromhex(by_seq[38]["hex"])[2:], bytes(len(bytes.fromhex(inv_c5_bad["hex"])) - 2))
+        self.assertEqual(bytes.fromhex(by_seq[42]["hex"]), b"\x01\xef\x00")
+        # Trade Market 0x01ee & 0x01f4 kept ONLY safe 7-byte header and zeroed body
+        self.assertEqual(bytes.fromhex(by_seq[41]["hex"])[:7], b"\x01\xee\x00\x00\x00\x00\x03")
+        self.assertEqual(bytes.fromhex(by_seq[41]["hex"])[7:], bytes(len(bytes.fromhex(tm_open_s["hex"])) - 7))
+        self.assertEqual(bytes.fromhex(by_seq[43]["hex"])[:7], b"\x01\xf4\x00\x00\x00\x00\x06")
+        self.assertEqual(bytes.fromhex(by_seq[43]["hex"])[7:], bytes(len(bytes.fromhex(tm_f4_s["hex"])) - 7))
+        # check_capture reports all OK and second scrub is idempotent
+        post = check_capture.check(recs)
+        self.assertTrue(all(st == "OK" for st, _ in post), post)
+        self.assertFalse(any(scrub_capture.Scrubber().scrub_all(recs).values()))
+
+        # 5. Version-aware 3.29 session: 3.29 S2C 0x01f4 (MTX list), S2C 0x01f6 (hideout unlocks), C2S 0x01ef (2B),
+        # C2S 0x01f7 (3B) MUST NOT be corrupted, while 3.29 0x00a6 / 0x01a1 / 0x01a2 / 0x00bf / 0x01e8 ARE scrubbed!
+        base_329 = [
+            mk(0, 1, "C2S", b"\x00\x02", "flush", kept=True),
+            mk(1, 1, "S2C", b"\x00\x04", kept=True),
+            mk(2, 1, "S2C", b"\x00\x14", kept=True),
+            mk(3, 2, "C2S", b"\x00\x0f", kept=True),
+            mk(4, 2, "C2S", b"\x00\x0e", kept=True),
+            mk(5, 2, "C2S", b"\x00\x1b\x00"),
+            mk(6, 2, "S2C", b"\x00\x11"),
+            mk(7, 2, "S2C", b"\x00\x27", kept=True),
+            mk(8, 3, "C2S", b"\x00\x0f", kept=True),
+        ]
+        keep_329_f4 = mk(10, 2, "S2C", b"\x01\xf4\x00\x01\xde\xad\xbe\xef\x11\x22")
+        keep_329_f6 = mk(11, 2, "S2C", b"\x01\xf6\x00\x00\x00\x00\xff\xff\x01\x02")
+        keep_329_ef = mk(12, 2, "C2S", b"\x01\xef")
+        keep_329_f7 = mk(13, 2, "C2S", b"\x01\xf7\x01")
+        s329_owner = mk(14, 2, "S2C", b"\x00\xa6" + w("OldHost#3456"))
+        s329_note = mk(15, 2, "C2S", b"\x01\xa2\x00\x00\x00\x00\x25" + w("legacy tab note") + b"\x00\x00\x07\x00\x12\x34")
+        s329_inv = mk(16, 2, "S2C", make_inv_change(0x00BF, [make_item_payload(note="legacy tab note")]))
+        s329_tm = mk(17, 2, "C2S", b"\x01\xe8\x00\x00\x00\x00\x09\x00\x43" + fake_jwt.encode("ascii") + b"\x00")
+        recs_329 = copy.deepcopy(base_329 + [keep_329_f4, keep_329_f6, keep_329_ef, keep_329_f7, s329_owner, s329_note, s329_inv, s329_tm])
+        scrub_capture.Scrubber().scrub_all(recs_329)
+        by_329 = {r["seq"]: r for r in recs_329}
+        for seq, orig in ((10, keep_329_f4), (11, keep_329_f6), (12, keep_329_ef), (13, keep_329_f7)):
+            self.assertEqual(by_329[seq]["hex"], orig["hex"])
+            self.assertNotIn("scrubbed", by_329[seq])
+        self.assertTrue(all(st == "OK" for st, _ in check_capture.check(recs_329)), check_capture.check(recs_329))
+
+        # 6. Redaction metadata bypass (kept=2 with full payload) & tampered 'scrubbed' marker on notes MUST fail check!
+        bad_kept = copy.deepcopy(recs)
+        spoof = copy.deepcopy(owner_ascii)
+        spoof["seq"] = 99
+        spoof["kept"] = 2   # fraudulent kept=2 on 15B owner packet
+        bad_kept.append(spoof)
+        res_kept = check_capture.check(bad_kept)
+        self.assertTrue(any(st == "LEAK" and "kept/len mismatch" in t for st, t in res_kept), res_kept)
+        tampered_note = copy.deepcopy(recs)
+        fake_marked = copy.deepcopy(note_list_330)
+        fake_marked["seq"] = 100
+        fake_marked["scrubbed"] = [[2, 4]]   # marked scrubbed, but note text is still intact!
+        tampered_note.append(fake_marked)
+        res_note = check_capture.check(tampered_note)
+        self.assertTrue(any(st == "LEAK" and "item note request" in t for st, t in res_note), res_note)
+
+        # 7. Split-session + learned notes in text siblings + .timeline.txt hex + live Records.close() .markers.txt!
+        sys.modules.setdefault("frida", types.ModuleType("frida"))
+        import run
+        with tempfile.TemporaryDirectory() as d:
+            f1, f2 = Path(d) / "cap.jsonl", Path(d) / "cap-part2.jsonl"
+            write_jsonl(f1, base_330[:8] + [owner_echo, inv_c5])
+            write_jsonl(f2, [base_330[8], owner_ascii, note_list_330])
+            (Path(d) / "cap.log").write_text(f"owner FakeHost#9012 note ~b/o 7 divine tok {short_jwt}\n", encoding="utf-8")
+            (Path(d) / "cap.timeline.txt").write_text(
+                f"0.0 S2C 0x00ac {owner_ascii['hex']}\n", encoding="utf-8"
+            )
+            (Path(d) / "cap.markers.txt").write_text(
+                json.dumps({"marker": 1, "time": "2026-12-14T00:00:00Z", "label": f"met FakeHost#9012 note ~b/o 7 divine {short_jwt}"}) + "\n",
+                encoding="utf-8",
+            )
+            res1 = check_capture.check_path(f1)
+            self.assertTrue(any(st == "LEAK" and "unscrubbed hex payload" in t for st, t in res1), res1)
+            quiet(scrub_capture.scrub_files, [f1, f2])
+            self.assertTrue(all(st == "OK" for st, _ in check_capture.check_path(f1)), check_capture.check_path(f1))
+            self.assertTrue(all(st == "OK" for st, _ in check_capture.check_path(f2)), check_capture.check_path(f2))
+            self.assertNotIn("FakeHost", (Path(d) / "cap.log").read_text(encoding="utf-8"))
+            self.assertNotIn("~b/o 7 divine", (Path(d) / "cap.log").read_text(encoding="utf-8"))
+            self.assertNotIn(short_jwt, (Path(d) / "cap.log").read_text(encoding="utf-8"))
+            self.assertNotIn(owner_ascii["hex"], (Path(d) / "cap.timeline.txt").read_text(encoding="utf-8"))
+            self.assertNotIn("FakeHost", (Path(d) / "cap.markers.txt").read_text(encoding="utf-8"))
+            self.assertNotIn("~b/o 7 divine", (Path(d) / "cap.markers.txt").read_text(encoding="utf-8"))
+            # Live Records.close() must scrub .markers.txt with learned names/notes before exit
+            live_base = Path(d) / "live-cap.jsonl"
+            (Path(d) / "live-cap.markers.txt").write_text(
+                json.dumps({"marker": 1, "time": "2026-12-14T00:00:00Z", "label": "visited FakeHost"}) + "\n",
+                encoding="utf-8",
+            )
+            lr = run.Records(str(live_base), scrub_capture.Scrubber(), threading.Lock())
+            owner_raw = bytes.fromhex(owner_ascii["hex"])
+            lr.write({"records": [{"seq": 1, "t": 0, "conn": 2, "dir": "S2C", "len": len(owner_raw), "framed": "send"}]}, owner_raw)
+            lr.close()
+            self.assertNotIn("FakeHost", (Path(d) / "live-cap.markers.txt").read_text(encoding="utf-8"))
+
+            # 8. Regression probes: 68-byte JWT in compact WStr (length byte 0x44 = 'D'), CJK U+4E00 account tag,
+            # UTF-16LE tag right after opcode 0x0099, single-char '~'/'#' vs single-emoji note, real capture_decode
+            # timeline format, live 3.29 Records.begin() header selection, and short kept=2 rejection.
+            jwt68 = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0MTIzNDUifQ.c2lnbmF0dXJlMTIzNDU2"
+            self.assertEqual(len(jwt68), 68)   # 0x0044 -> low length byte is ASCII 'D'
+            jwt68_rec = mk(60, 2, "S2C", b"\x00\x98" + w(jwt68))
+            cjk_tag_le = mk(61, 2, "S2C", b"\x00\x98" + "玩家一#4321".encode("utf-16-le"))
+            cjk_tag_be = mk(62, 2, "S2C", b"\x00\x98" + "玩家一#4321".encode("utf-16-be"))
+            op99_cyr = mk(63, 2, "S2C", b"\x00\x99" + "Игрок#4321".encode("utf-16-le"))
+            tilde_note = mk(64, 2, "C2S", b"\x01\xae\x00\x00\x00\x01\x00\x00\x00\x04" + w("~"))
+            hash_note = mk(65, 2, "C2S", b"\x01\xae\x00\x00\x00\x01\x00\x00\x00\x05" + w("#"))
+            emoji_only = mk(66, 2, "C2S", b"\x01\xae\x00\x00\x00\x01\x00\x00\x00\x06" + w("🔥"))
+            tick_th = mk(67, 2, "C2S", b"\x00\x1b\x7e\x23\x01\x02\x03")   # contains '~' & '#': MUST stay untouched!
+            emoji_echo = mk(68, 2, "S2C", b"\x00\x98" + "🔥".encode("utf-8") + "🔥".encode("utf-16-le")
+                            + "🔥".encode("utf-16-be") + wstr_bytes("🔥"))
+            probe_recs = copy.deepcopy(base_330 + [
+                jwt68_rec, cjk_tag_le, cjk_tag_be, op99_cyr, tilde_note, hash_note, emoji_only, tick_th, emoji_echo,
+            ])
+            pre_p = check_capture.check(probe_recs)
+            self.assertTrue(any(st == "LEAK" and "token pattern" in t for st, t in pre_p), pre_p)
+            self.assertTrue(any(st == "LEAK" and "account tag" in t for st, t in pre_p), pre_p)
+            scrub_capture.Scrubber().scrub_all(probe_recs)
+            p_by = {r["seq"]: bytes.fromhex(r["hex"]) for r in probe_recs}
+            # Length prefix 0x0044 preserved, 68-byte JWT blanked
+            self.assertEqual(p_by[60][:4], b"\x00\x98\x00\x44")
+            self.assertEqual(p_by[60][4:], b"X" * 68)
+            # CJK U+4E00 tags scrubbed in both UTF-16LE and UTF-16BE
+            self.assertNotIn("玩家一".encode("utf-16-le"), p_by[61])
+            self.assertNotIn("玩家一".encode("utf-16-be"), p_by[62])
+            # Opcode 0x0099 preserved intact right before UTF-16LE Cyrillic tag
+            self.assertEqual(p_by[63][:2], b"\x00\x99")
+            self.assertNotIn("Игрок".encode("utf-16-le"), p_by[63])
+            # Single-char '~' and '#' did NOT corrupt 7-byte tick
+            self.assertEqual(p_by[67], bytes.fromhex(tick_th["hex"]))
+            # Single-emoji note scrubbed in all 4 binary encodings AND marker labels
+            for enc in ("🔥".encode("utf-8"), "🔥".encode("utf-16-le"), "🔥".encode("utf-16-be"), wstr_bytes("🔥")):
+                self.assertNotIn(enc, p_by[68])
+            self.assertNotIn("🔥", scrub_capture.scrub_markers(
+                json.dumps({"marker": 1, "time": "2026-12-14T00:00:00Z", "label": "seen 🔥 here"}) + "\n",
+                set(), {"🔥"},
+            ))
+            self.assertTrue(all(st == "OK" for st, _ in check_capture.check(probe_recs)), check_capture.check(probe_recs))
+            # Short kept=2 (0-byte or 1-byte) MUST fail check_capture
+            bad_short = copy.deepcopy(probe_recs)
+            bad_short.append({"seq": 98, "t": 98, "conn": 2, "dir": "C2S", "len": 10, "hex": "00", "framed": "send", "kept": 2})
+            self.assertTrue(any(st == "LEAK" and "kept/len mismatch" in t for st, t in check_capture.check(bad_short)))
+            # Real capture_decode.py timeline format: opaque Trade Market body, short note, odd-byte truncated 0x00c5
+            # note (--head 43 leaving byte 0x5a of 'Z') and nested Base 0x40 skin note (--head 59) caught & scrubbed,
+            # while clean note-free truncated 0x00c5 passes check_capture without false positive.
+            clean_c5 = make_inv_change(0x00C5, [make_item_payload(note=None)])
+            z_c5 = make_inv_change(0x00C5, [make_item_payload(note="Z")])
+            skin_1c_c5 = make_inv_change(0x00C5, [make_item_payload(note=None, nested_skin=make_item_payload(note="1c"))])
+            tl_path = Path(d) / "tlcap.jsonl"
+            write_jsonl(tl_path, copy.deepcopy(probe_recs))
+            tl_txt = Path(d) / "tlcap.timeline.txt"
+            tl_txt.write_text(
+                f"    1.000 #2i S>C 0x01ee     25   0000000003deadbeefcafe\n"
+                f"    1.100 #2i C>S 0x01ae     14   000000010000000200023163\n"
+                f"    1.200 #2i S>C 0x00c5    100   {clean_c5[2:20].hex()}…\n"
+                f"    1.300 #2i S>C 0x00c5    100   {z_c5[2:45].hex()}…\n"
+                f"    1.400 #2i S>C 0x00c5    100   {skin_1c_c5[2:61].hex()}…\n",
+                encoding="utf-8",
+            )
+            tl_pre = check_capture.check_path(tl_path)
+            self.assertTrue(any(st == "LEAK" and "unscrubbed hex payload" in t for st, t in tl_pre), tl_pre)
+            # Also verify odd-byte truncated --head 43 alone and nested skin --head 59 alone each fail check_capture!
+            for single_line in (
+                f"    1.300 #2i S>C 0x00c5    100   {z_c5[2:45].hex()}…\n",
+                f"    1.400 #2i S>C 0x00c5    100   {skin_1c_c5[2:61].hex()}…\n",
+            ):
+                tl_txt.write_text(single_line, encoding="utf-8")
+                self.assertTrue(any(st == "LEAK" and "unscrubbed hex payload" in t for st, t in check_capture.check_path(tl_path)))
+            tl_txt.write_text(
+                f"    1.000 #2i S>C 0x01ee     25   0000000003deadbeefcafe\n"
+                f"    1.100 #2i C>S 0x01ae     14   000000010000000200023163\n"
+                f"    1.200 #2i S>C 0x00c5    100   {clean_c5[2:20].hex()}…\n"
+                f"    1.300 #2i S>C 0x00c5    100   {z_c5[2:45].hex()}…\n"
+                f"    1.400 #2i S>C 0x00c5    100   {skin_1c_c5[2:61].hex()}…\n",
+                encoding="utf-8",
+            )
+            quiet(scrub_capture.scrub_files, [tl_path])
+            tl_post = check_capture.check_path(tl_path)
+            self.assertTrue(all(st == "OK" for st, _ in tl_post), tl_post)
+            tl_after = tl_txt.read_text(encoding="utf-8")
+            self.assertNotIn("deadbeef", tl_after)
+            self.assertNotIn("3163", tl_after)
+            self.assertNotIn("010000005a", tl_after)
+            self.assertNotIn("31006300", tl_after)
+            # Live Records.begin() with explicit 3.29 header sets protocol='3.29' before any login packet
+            live_329 = Path(d) / "live329.jsonl"
+            s329 = scrub_capture.Scrubber()
+            lr329 = run.Records(str(live_329), s329, threading.Lock())
+            lr329.begin({"game_version": "3.29.3d", "exe": "Game.exe"})
+            self.assertEqual(s329.protocol, "3.29")
+            raw_f6 = bytes.fromhex(keep_329_f6["hex"])
+            raw_e0 = b"\x01\xe0\x00\x00\x00\x00\x01secret"
+            lr329.write({"records": [{"seq": 1, "t": 0, "conn": 2, "dir": "S2C", "len": len(raw_f6), "framed": "send"},
+                                     {"seq": 2, "t": 1, "conn": 2, "dir": "C2S", "len": len(raw_e0), "framed": "send"}]},
+                        raw_f6 + raw_e0)
+            lr329.close()
+            live_recs = scrub_capture.read(live_329)
+            self.assertEqual(live_recs[0]["hex"], raw_f6.hex())
+            self.assertEqual(bytes.fromhex(live_recs[1]["hex"])[:7], raw_e0[:7])
+            self.assertEqual(bytes.fromhex(live_recs[1]["hex"])[7:], bytes(len(raw_e0) - 7))
+
 
 class Parts(unittest.TestCase):
     """run.py --rotate-file: one session in several part files (<base>.jsonl, <base>-part2.jsonl, ...)."""
