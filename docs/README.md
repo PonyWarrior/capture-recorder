@@ -11,6 +11,7 @@ game's terms of use and may get your account banned.
 | [Output files](output.md) | every file a capture writes and what is in it, the record format |
 | [Troubleshooting](troubleshooting.md) | the errors you can meet and what to do |
 | [Validating a new game version](new-game-version.md) | when a new client build is refused: what to check, how to make the entry, what the PR needs, how it is reviewed |
+| [Static verification](static-verification.md) | checking a new build without recording: identity, hooks, the detection side, and what a static pass can't tell you |
 
 The commands in these pages are run from the folder the scripts are in. They are Windows commands (`cmd` or
 PowerShell); `python` is Python 3.

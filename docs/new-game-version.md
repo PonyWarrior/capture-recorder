@@ -4,7 +4,8 @@ The scrubber is only as good as the message layouts it knows, and a new client b
 moved the login character list from `0x0015` to `0x0017`, and the instance info from `0x0014` to `0x0016`). So the
 recorder accepts only builds listed in `verified-versions.json`, or not newer than the newest listed one. This page is
 how a new build gets listed: what to check, how to make the entry, what the pull request contains and how it is
-reviewed.
+reviewed. A static pass over the exe — identity, hooks and the detection side, before anything is attached — is in
+[static-verification.md](static-verification.md).
 
 ## How you know a new build is out
 
