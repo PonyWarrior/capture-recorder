@@ -33,16 +33,17 @@ What the client reports and sees, checked in a disassembler or a strings/import 
 
 - **Frida traces.** Strings for `\pipe\frida`, `frida-agent`, `gum-js`: the official client has none. A strings dump
   does contain "frida" inside other words (e.g. "Friday") — check the context, don't count raw hits.
-- **PEB walks.** Every `gs:[0x30]` read. The official client has about ten sites: the CRT's, and a one-shot startup
-  walk (PEB → `Ldr` → `InMemoryOrderModuleList`) cached once behind a flag byte in the client object. A one-shot
-  startup cache is inert; a periodic re-walk would expose injected modules (`frida-agent.dll`). Check which it is:
-  the walk's gate is a flag set once at startup, not a timer.
+- **PEB walks.** Every `gs:[0x30]` (TEB → `[teb+0x60]` PEB) and `gs:[0x60]` (direct PEB) read. On 3.30.0f there are
+  about a dozen `gs:[0x30]` sites (plus three CRT `gs:[0x60]` reads): the CRT's, and a one-shot startup walk
+  (PEB → `Ldr` → `InLoadOrderModuleList`, `[ldr+0x10]`) cached once behind a flag byte in the client object. A
+  one-shot startup cache is inert; a periodic re-walk would expose injected modules (`frida-agent.dll`). Check which
+  it is: the walk's gate is a flag set once at startup, not a timer.
 - **IsDebuggerPresent.** One import, a few call sites: one in the client's deadlock detector, the rest CRT.
 - **The hardware report (instance C→S `0x02dd`).** Its sender: find the id write (`mov eax, 2DDh`-shaped). On
-  3.30.0f the sender reads a flag byte at `[obj+0xD1C2]`, sets it, serializes the report through a table of exe
-  virtual addresses (an ASLR/build fingerprint the server sees once per client) and sends it through the instance
-  client's vtable (`[obj+0xC6F0]` → `[rax+0x370]`). The recorder zeroes this payload; check the id still matches what
-  `scrub_capture.py` scrubs (instance C→S `0x02dd`) and the offsets still parse.
+  3.30.0f the sender reads a flag byte at `[obj+0xD1C2]`, sets it, builds the report through a vtable call
+  (`[obj+0xC6F0]` → `[rax+0x370]`) and a table of exe virtual addresses (an ASLR/build fingerprint the server sees
+  once per client), then sends it through `send_locked` (flushing `[obj+0xC700]` when requested). `scrub_capture.py`
+  zeroes the entire payload after the 2-byte id (`ZEROED`); check the id still matches instance C→S `0x02dd`.
 - **Debug hooks and dumps.** `SetWindowsHookExW` with WH_DEBUG (13) on the null module, its `SystemParametersInfoW`
   calls, and the `MiniDumpWriteDump` / `OpenProcess` / `CreateProcessW` / `VirtualProtect` imports. All present and
   unchanged on 3.30.0f.
@@ -59,4 +60,5 @@ didn't; that comparison is the verdict of a static pass.
 Whether message ids moved (`0x0017`, `0x00ad`, …), whether the scrubber still blanks everything, whether the capture
 checks pass: that needs the recorded session (new-game-version.md, steps 3–4). A static pass says the build is
 recognizable and the hooks fit. A passing session shows that the documented checks passed for the messages observed.
-It does not rule out unidentified personal data. See [Before you share a capture](privacy-and-checks.md#before-you-share-a-capture).
+It does not rule out unidentified personal data. See
+[Before you share a capture](privacy-and-checks.md#before-you-share-a-capture).
