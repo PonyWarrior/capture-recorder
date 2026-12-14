@@ -11,9 +11,11 @@ official exe without complaint; auto-analysis of the 80 MB takes a while).
 python client_version.py "<path>\PathOfExileSteam.exe"
 ```
 
-It prints the fields an entry needs (`size`, `file_version`, `link_time`, `sha256`) and exits 1 until the entry
-exists. The exe also holds its release version as text: the official exe contains its git tag (twice, `tags/3.30.0f`
-on 3.30.0f), so searching the file for a `3.3x.x` pattern names the version without starting the game.
+It prints the fields an entry needs (`size`, `file_version`, `link_time`, `sha256`). An unlisted build newer than
+every verified build exits 1. Exit 0 alone does not establish an exact match: check whether the result names a
+`game_version` or reports `not_newer_than`. The exe also holds its release version as text: the official exe contains
+its git tag (twice, `tags/3.30.0f` on 3.30.0f), so searching the file for a `3.3x.x` pattern names the version
+without starting the game.
 
 ## 2. The hooks fit
 
@@ -56,4 +58,5 @@ didn't; that comparison is the verdict of a static pass.
 
 Whether message ids moved (`0x0017`, `0x00ad`, …), whether the scrubber still blanks everything, whether the capture
 checks pass: that needs the recorded session (new-game-version.md, steps 3–4). A static pass says the build is
-recognizable and the hooks fit; the session says the capture is safe to keep.
+recognizable and the hooks fit. A passing session shows that the documented checks passed for the messages observed.
+It does not rule out unidentified personal data. See [Before you share a capture](privacy-and-checks.md#before-you-share-a-capture).
