@@ -55,6 +55,8 @@ def w(s):
 
 # the capture header run.py writes: a build listed in verified-versions.json
 VERIFIED_CLIENT = {k: client_version.load()[0][k] for k in ("game_version", "exe", "size", "file_version", "link_time", "sha256")}
+# the shipped list's newest (entries are oldest first): decides which builds count as past builds
+NEWEST_GAME_VERSION = client_version.load()[-1]["game_version"]
 
 
 def write_jsonl(path, recs, client=VERIFIED_CLIENT):
@@ -1235,11 +1237,11 @@ class ClientVersion(unittest.TestCase):
             client_version.verify(VERIFIED_CLIENT | {"sha256": "ab" * 32, "link_time": None}, [e])
 
     def test_past_builds_accepted(self):
-        # current and past builds count as verified: a 3.29.3d exe (link 0x6af26d5e), the same link time as the
-        # newest entry with another hash; the shipped list
+        # current and past builds count as verified: a 3.29.3d exe (link 0x6af26d5e), the same link time as a
+        # listed entry with another hash; the shipped list
         for lt in ("0x6af26d5e", VERIFIED_CLIENT["link_time"]):
             old = VERIFIED_CLIENT | {"exe": "Game.exe", "sha256": "cd" * 32, "link_time": lt}
-            self.assertEqual(client_version.verify(old), {"game_version": None, "not_newer_than": "3.30.0e"})
+            self.assertEqual(client_version.verify(old), {"game_version": None, "not_newer_than": NEWEST_GAME_VERSION})
         # the newest entry decides, whatever the list's order
         older = VERIFIED_CLIENT | {"game_version": "3.29.3d", "sha256": "ef" * 32, "link_time": "0x6af26d5e",
                                    "verified": "2026-12-08"}
@@ -1256,7 +1258,7 @@ class ClientVersion(unittest.TestCase):
         with unittest.mock.patch.object(client_version, "identify", lambda exe: dict(old)):
             header = run.gate("Game.exe")
         self.assertEqual(header.pop("path"), scrub_capture.scrub_local(os.path.realpath("Game.exe")))
-        self.assertEqual(header, {"not_newer_than": "3.30.0e", "game_version": None} | old)
+        self.assertEqual(header, {"not_newer_than": NEWEST_GAME_VERSION, "game_version": None} | old)
 
     def test_run_gate(self):
         sys.modules.setdefault("frida", types.ModuleType("frida"))
@@ -1374,7 +1376,7 @@ class ClientVersion(unittest.TestCase):
         cases = [(VERIFIED_CLIENT, 0, "OK client build verified: 3.30.0e"),
                  (None, 0, "OK no client build in the capture header (recorded before the version check: a past build)"),
                  (VERIFIED_CLIENT | {"sha256": "ef" * 32, "link_time": "0x6af26d5e"}, 0,
-                  "OK client build not newer than verified 3.30.0e"),
+                  "OK client build not newer than verified " + NEWEST_GAME_VERSION),
                  (VERIFIED_CLIENT | {"sha256": "ef" * 32, "link_time": "0x6c000000"}, 3,
                   "UNVERIFIED client build not verified (newer than every verified build)"),
                  (VERIFIED_CLIENT | {"sha256": "ef" * 32, "link_time": None}, 3,
