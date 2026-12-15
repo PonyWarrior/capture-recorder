@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import binascii
 import hashlib
 import hmac
 import json
@@ -360,7 +361,16 @@ class LoginKeys:
             "serverStaticPrivate": f"{self.server_static_private:x}",
             "clientStaticPublic": f"{self.client_static_public:x}",
         }
-        out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        text = json.dumps(payload, indent=2) + "\n"
+        if os.name != "nt":
+            fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                os.write(fd, text.encode("utf-8"))
+            finally:
+                os.close(fd)
+            os.chmod(out, 0o600)
+        else:
+            out.write_text(text, encoding="utf-8")
         return out
 
     @classmethod
@@ -526,13 +536,21 @@ def load_hnc_mask(path: Path | str) -> bytes:
     raw_bytes = target.read_bytes()
     if len(raw_bytes) == 64 and hashlib.sha256(raw_bytes).hexdigest() == HNC_MASK_SHA256:
         return raw_bytes
-    data = json.loads(raw_bytes.decode("utf-8"))
-    if isinstance(data.get("HncMaskBytes"), str):
-        mask = base64.b64decode(data["HncMaskBytes"])
-    elif isinstance(data.get("HncMask"), str):
-        mask = bytes.fromhex(data["HncMask"])
-    else:
-        raise ValueError(f"No HncMaskBytes/HncMask in {target}")
+    try:
+        data = json.loads(raw_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid HNC mask file {target}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected JSON object in HNC mask file {target}")
+    try:
+        if isinstance(data.get("HncMaskBytes"), str):
+            mask = base64.b64decode(data["HncMaskBytes"], validate=True)
+        elif isinstance(data.get("HncMask"), str):
+            mask = bytes.fromhex(data["HncMask"])
+        else:
+            raise ValueError(f"No HncMaskBytes/HncMask in {target}")
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError(f"Malformed HNC mask payload in {target}: {exc}") from exc
     return verify_hnc_mask(mask, str(target))
 
 

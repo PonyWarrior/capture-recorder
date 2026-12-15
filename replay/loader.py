@@ -6,6 +6,7 @@ captures without a login stream.
 
 from __future__ import annotations
 
+import glob
 import gzip
 import json
 import re
@@ -143,7 +144,7 @@ def resolve_capture_paths(spec: str | Path) -> List[Path]:
     base = parent / f"{stem}{ext}"
     if base.exists():
         parts.append((1, base))
-    for sib in parent.glob(f"{stem}-part*{ext}"):
+    for sib in parent.glob(f"{glob.escape(stem)}-part*{glob.escape(ext)}"):
         sm = _PART_RE.match(sib.name)
         if sm and sm.group("part"):
             parts.append((int(sm.group("part")), sib))
@@ -195,6 +196,26 @@ def _parse_area_instance(payload: bytes) -> Tuple[int, int, int, int]:
         return 0, 0, 0, 0
 
 
+def _looks_like_league_list(payload: bytes) -> bool:
+    """Return True if S2C 0x001B/0x001D matches Auth LeagueList rather than Instance AreaInstance."""
+    r = WireReader(payload)
+    try:
+        op = r.u16()
+        if op not in (0x001B, 0x001D):
+            return False
+        server_time = r.raw_u64()
+        count = r.u32()
+        if not (1_400_000_000 <= server_time <= 4_000_000_000):
+            return False
+        if not (1 <= count <= 64):
+            return False
+        league_name = r.wstr()
+        _desc = r.wstr()
+        return bool(league_name)
+    except (WireShortError, ValueError):
+        return False
+
+
 def _try_parse_char_hint(payload: bytes) -> Optional[CharacterHint]:
     """Extract first character entry from S2C 0x0015 (3.29) or 0x0017 (3.30)."""
     r = WireReader(payload)
@@ -207,15 +228,17 @@ def _try_parse_char_hint(payload: bytes) -> Optional[CharacterHint]:
             return None
         name = r.wstr()
         league = r.wstr()
-        class_byte = r.u8()
+        _dead = r.u8()  # B49: hardcore death / blocked flag
         _b4d = r.u8()
-        level = r.u8()
+        level = r.u8()  # B48
+        _u40 = r.u32()
+        class_byte = r.u8()  # B4a
         if not name or set(name) == {"X"}:
             name = "ReplayHero"
         if not league:
             league = "Standard"
         return CharacterHint(name=name, league=league, class_byte=class_byte, level=max(1, level))
-    except WireShortError:
+    except (WireShortError, ValueError):
         return None
 
 
@@ -270,14 +293,21 @@ def load_capture(spec: str | Path) -> CaptureData:
                     pass
             continue
 
-        payload = bytes.fromhex(obj["hex"])
-        seq = int(obj.get("seq", len(cap.records)))
-        t_ms = int(obj.get("t", 0))
-        direction = str(obj.get("dir", "")).upper()
-        conn = int(obj.get("conn", 0))
-        orig_len = int(obj.get("len", len(payload)))
-        framed = str(obj.get("framed", ""))
-        kept = obj.get("kept")
+        hex_str = obj.get("hex")
+        if not isinstance(hex_str, str):
+            raise ValueError(f"Malformed capture record at seq={obj.get('seq', '?')}: hex must be a string")
+        try:
+            payload = bytes.fromhex(hex_str)
+            seq = int(obj.get("seq", len(cap.records)))
+            t_ms = int(obj.get("t", 0))
+            direction = str(obj.get("dir", "")).upper()
+            conn = int(obj.get("conn", 0))
+            orig_len = int(obj.get("len", len(payload)))
+            framed = str(obj.get("framed", ""))
+            kept_raw = obj.get("kept")
+            kept = int(kept_raw) if kept_raw is not None else None
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"Malformed capture record at seq={obj.get('seq', '?')}: {exc}") from exc
         is_truncated = kept is not None or len(payload) != orig_len
         is_scrubbed = is_truncated or bool(obj.get("scrubbed"))
         if is_scrubbed:
@@ -291,7 +321,7 @@ def load_capture(spec: str | Path) -> CaptureData:
             payload=payload,
             orig_len=orig_len,
             framed=framed,
-            kept=int(kept) if kept is not None else None,
+            kept=kept,
             scrubbed=is_scrubbed,
             truncated=is_truncated,
         )
@@ -311,7 +341,11 @@ def load_capture(spec: str | Path) -> CaptureData:
 
         op = rec.opcode
         if conn not in conn_kinds:
-            if direction == "C2S" and op == 0x0002:
+            if (direction == "C2S" and op in (0x0002, 0x0003, 0x0005, 0x0006, 0x0007)) or (
+                direction == "S2C" and op in (0x0002, 0x0004)
+            ):
+                conn_kinds[conn] = "login"
+            elif direction == "S2C" and op in (0x001B, 0x001D) and _looks_like_league_list(payload):
                 conn_kinds[conn] = "login"
             elif direction == "C2S" and op == 0x000F:
                 conn_kinds[conn] = "instance"
@@ -421,7 +455,7 @@ def load_capture(spec: str | Path) -> CaptureData:
             continue
         z = open_zones.get(rec.conn)
         if z is not None:
-            z["end_ms"] = rec.t_ms
+            z["end_ms"] = max(z["end_ms"], rec.t_ms)
             if rec.direction == "S2C":
                 z["s2c_count"] += 1
                 if rec.scrubbed:

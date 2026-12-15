@@ -194,7 +194,7 @@ class WireReader:
                 chars.append(chr(cp))
             elif b == 0xC0:
                 (cp,) = struct.unpack("<I", self._need(4))
-                chars.append(chr(cp))
+                chars.append(chr(cp) if cp <= 0x10FFFF else "\ufffd")
             else:
                 chars.append(chr(b))
         return "".join(chars)
@@ -253,16 +253,18 @@ def encode_char_list(
     league: str = "Standard",
     class_byte: int = 3,  # Witch
     level: int = 1,
+    dead: int = 0,
 ) -> bytes:
     w = WireWriter().u16(proto.s2c_char_list).u8(1)
+    # ListEntry15: Name, Text(League), B49(dead), B4d, B48(level), U40, B4a(class), U44, U46, B4b, B4c
     (
         w.wstr(name)
         .wstr(league)
-        .u8(class_byte)
+        .u8(dead & 0xFF)
         .u8(0)
         .u8(max(1, min(100, level)))
         .u32(0)
-        .u8(0)
+        .u8(class_byte & 0xFF)
         .u16(0)
         .u16(0)
         .u8(0)

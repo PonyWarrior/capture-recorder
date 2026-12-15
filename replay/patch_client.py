@@ -62,6 +62,7 @@ class ClientPatchProfile:
     opening_digest_prefix: bytes
     hnc_mask_offset: int = 0
     code_patches: tuple[CodePatch, ...] = ()
+    loose_file_code_patches: tuple[CodePatch, ...] = ()
     alt_exe_names: tuple[str, ...] = ()
 
 
@@ -118,8 +119,12 @@ PROFILE_330E = ClientPatchProfile(
 #   0x2fc91f0 (VA 0x142fca1f0): 0x346-byte DSA SPKI DER
 #   0x2fc9540 (VA 0x142fca540): 384-byte ClientStaticPrivate
 #   0x2fe9eb0 (VA 0x142feaeb0): 64-byte HNC side-channel mask
-#   0xfb826   (VA 0x1400fc426): jne 0x1400fc557 -> jmp 0x1400fc557; nop (skip Standalone Patcher)
-#   0x28f2621 (VA 0x1428f3221): xor al, al -> mov al, 1
+#   0xdf8410  (VA 0x140df9010): detect_platform() -> xor eax, eax; ret; nop; nop (Standalone=0)
+#   0xf7980   (VA 0x1400f8580): je 0x1400f878d -> jmp 0x1400f878d; nop (skip SteamAPI_RestartAppIfNecessary + SteamAPI_Init)
+#   0xfb9de   (VA 0x1400fc5de): jne 0x1400fd95a -> jmp 0x1400fd95a; nop (skip Standalone Patcher)
+#   Loose-file layout only (Bundles2/ without Content.ggpk):
+#   0xfb826   (VA 0x1400fc426): jne 0x1400fc557 -> jmp 0x1400fc557; nop (skip Content.ggpk open)
+#   0x28f2621 (VA 0x1428f3221): xor al, al -> mov al, 1 (bypass bundle index check)
 PROFILE_329D = ClientPatchProfile(
     version="3.29.3d",
     exe_name="PathOfExileSteam.exe",
@@ -137,7 +142,27 @@ PROFILE_329D = ClientPatchProfile(
     hnc_mask_offset=0x2FE9EB0,
     code_patches=(
         CodePatch(
+            name="detect_platform_standalone",
+            offset=0xDF8410,
+            expected=bytes.fromhex("48895c2420"),
+            replacement=bytes.fromhex("31c0c39090"),
+        ),
+        CodePatch(
+            name="skip_steam_restart_and_init",
+            offset=0xF7980,
+            expected=bytes.fromhex("0f8407020000"),
+            replacement=bytes.fromhex("e90802000090"),
+        ),
+        CodePatch(
             name="skip_standalone_patcher",
+            offset=0xFB9DE,
+            expected=bytes.fromhex("0f8576130000"),
+            replacement=bytes.fromhex("e97713000090"),
+        ),
+    ),
+    loose_file_code_patches=(
+        CodePatch(
+            name="skip_content_ggpk",
             offset=0xFB826,
             expected=bytes.fromhex("0f852b010000"),
             replacement=bytes.fromhex("e92c01000090"),
@@ -258,8 +283,12 @@ def patch_exe_bytes(
     orig_bytes: bytes,
     keys: LoginKeys,
     profile: ClientPatchProfile = PROFILE_330E,
+    *,
+    loose_files: bool = False,
 ) -> bytes:
     """Validate original client bytes (fail-closed) and return patched bytes."""
+    if not orig_bytes:
+        raise PatchError("Original executable is empty")
     if len(orig_bytes) != profile.exe_size:
         raise PatchError(
             f"Size mismatch for {profile.version}: expected {profile.exe_size}, got {len(orig_bytes)}"
@@ -282,7 +311,8 @@ def patch_exe_bytes(
 
     _check_client_static_private(orig_bytes, keys, profile)
 
-    for cp in profile.code_patches:
+    active_patches = profile.code_patches + (profile.loose_file_code_patches if loose_files else ())
+    for cp in active_patches:
         if len(cp.expected) != len(cp.replacement):
             raise PatchError(f"CodePatch {cp.name} length mismatch")
         if orig_bytes[cp.offset : cp.offset + len(cp.expected)] != cp.expected:
@@ -301,7 +331,7 @@ def patch_exe_bytes(
     patched[der_off : der_off + profile.der_len] = new_der
     srv_off = profile.server_static_public_offset
     patched[srv_off : srv_off + profile.static_len] = new_srv_pub
-    for cp in profile.code_patches:
+    for cp in active_patches:
         patched[cp.offset : cp.offset + len(cp.replacement)] = cp.replacement
     return bytes(patched)
 
@@ -312,8 +342,11 @@ def verify_patched_bytes(
     *,
     orig_bytes: Optional[bytes] = None,
     profile: ClientPatchProfile = PROFILE_330E,
+    loose_files: Optional[bool] = None,
 ) -> None:
     """Verify patched executable bytes match login-keys.json and nothing else changed."""
+    if not patched_bytes:
+        raise PatchError("Patched executable is empty")
     if len(patched_bytes) != profile.exe_size:
         raise PatchError(
             f"Patched size mismatch: expected {profile.exe_size}, got {len(patched_bytes)}"
@@ -343,14 +376,42 @@ def verify_patched_bytes(
         if patched_bytes[cp.offset : cp.offset + len(cp.replacement)] != cp.replacement:
             raise PatchError(f"CodePatch {cp.name} at 0x{cp.offset:x} was not applied")
 
+    applied_loose = False
+    if profile.loose_file_code_patches:
+        states = []
+        for cp in profile.loose_file_code_patches:
+            cur = patched_bytes[cp.offset : cp.offset + len(cp.replacement)]
+            if cur == cp.replacement:
+                states.append(True)
+            elif cur == cp.expected:
+                states.append(False)
+            else:
+                raise PatchError(f"CodePatch {cp.name} at 0x{cp.offset:x} has unexpected bytes")
+        if len(set(states)) != 1:
+            raise PatchError("Loose-file code patches are only partially applied")
+        applied_loose = states[0]
+        if loose_files is not None and applied_loose != loose_files:
+            raise PatchError(
+                f"Loose-file code patches expected={loose_files}, found={applied_loose}"
+            )
+
     if orig_bytes is not None:
+        if not orig_bytes:
+            raise PatchError("Original executable is empty")
         if len(orig_bytes) != len(patched_bytes):
             raise PatchError("Original and patched binary lengths differ")
+        orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+        if orig_sha != profile.exe_sha256:
+            raise PatchError(
+                f"Original executable SHA-256 mismatch for {profile.version}: "
+                f"expected {profile.exe_sha256}, got {orig_sha}"
+            )
+        active_patches = profile.code_patches + (profile.loose_file_code_patches if applied_loose else ())
         spans = sorted(
             [
                 (srv_off, srv_off + profile.static_len),
                 (der_off, der_off + profile.der_len),
-                *((cp.offset, cp.offset + len(cp.replacement)) for cp in profile.code_patches),
+                *((cp.offset, cp.offset + len(cp.replacement)) for cp in active_patches),
             ]
         )
         cursor = 0
@@ -391,14 +452,33 @@ def format_gateway_list(
     return b"\xff\xfe" + out_text.encode("utf-16-le")
 
 
+def _is_windows_reparse_point(path: Path) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_file_attributes", 0) & 0x0400)
+
+
+def _is_loose_file_layout(src_dir: Path) -> bool:
+    return (src_dir / "Bundles2").is_dir() and not (src_dir / "Content.ggpk").is_file()
+
+
 def _make_dir_junction(link_path: Path, target_path: Path) -> None:
     is_junc = getattr(link_path, "is_junction", None)
-    already_link = link_path.is_symlink() or (os.name == "nt" and callable(is_junc) and is_junc())
-    if link_path.exists() or link_path.is_symlink():
+    is_reparse = (callable(is_junc) and is_junc()) or _is_windows_reparse_point(link_path)
+    is_sym = link_path.is_symlink()
+    already_link = is_sym or is_reparse
+    if link_path.exists() or is_sym or is_reparse:
         if already_link:
             if link_path.resolve() == target_path.resolve():
                 return
-            link_path.unlink()
+            if is_reparse and (not is_sym or (os.name == "nt" and link_path.is_dir())):
+                link_path.rmdir()
+            else:
+                link_path.unlink()
         else:
             raise PatchError(f"Destination subdirectory already exists and is not a link: {link_path}")
     if os.name == "nt":
@@ -444,8 +524,10 @@ def prepare_scratch_client(
     """Create a patched client copy in dest_dir without modifying source_dir."""
     src = Path(source_dir).resolve()
     dst = Path(dest_dir).resolve()
-    if dst == src or src in dst.parents:
-        raise PatchError(f"Destination {dst} must not be inside source directory {src}")
+    if not src.is_dir():
+        raise PatchError(f"Source client directory does not exist or is not a directory: {src}")
+    if dst == src or src in dst.parents or dst in src.parents:
+        raise PatchError(f"Destination {dst} must not overlap with source directory {src}")
 
     if profile is None:
         src_exe = find_source_exe(src, None)
@@ -455,8 +537,21 @@ def prepare_scratch_client(
         src_exe = find_source_exe(src, profile)
         orig_bytes = src_exe.read_bytes()
 
-    patched_bytes = patch_exe_bytes(orig_bytes, keys, profile)
-    verify_patched_bytes(patched_bytes, keys, orig_bytes=orig_bytes, profile=profile)
+    loose_files = _is_loose_file_layout(src)
+    patched_bytes = patch_exe_bytes(orig_bytes, keys, profile, loose_files=loose_files)
+    verify_patched_bytes(
+        patched_bytes,
+        keys,
+        orig_bytes=orig_bytes,
+        profile=profile,
+        loose_files=loose_files,
+    )
+
+    orig_gw: Optional[bytes] = None
+    for gw_cand in (src / "gateway_list.txt", src / "Bundles2" / "gateway_list.txt"):
+        if gw_cand.is_file():
+            orig_gw = gw_cand.read_bytes()
+            break
 
     dst.mkdir(parents=True, exist_ok=True)
 
@@ -473,6 +568,8 @@ def prepare_scratch_client(
     skip_files = {
         profile.exe_name.lower(),
         *(n.lower() for n in profile.alt_exe_names),
+        "pathofexile.exe",
+        "pathofexile_x64.exe",
         "pathofexile_x64steam.exe",
         "gateway_list.txt",
     }
@@ -493,12 +590,12 @@ def prepare_scratch_client(
                     continue
             shutil.copy2(entry, target_file)
 
-    dst_exe = dst / src_exe.name
-    dst_exe.write_bytes(patched_bytes)
-
-    src_gw = src / "gateway_list.txt"
-    orig_gw = src_gw.read_bytes() if src_gw.is_file() else None
     (dst / "gateway_list.txt").write_bytes(format_gateway_list(auth_host, auth_port, orig_gw))
+
+    dst_exe = dst / src_exe.name
+    tmp_exe = dst_exe.with_name(f".{dst_exe.name}.{os.getpid()}.tmp")
+    tmp_exe.write_bytes(patched_bytes)
+    os.replace(tmp_exe, dst_exe)
 
     return dst_exe
 

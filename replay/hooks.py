@@ -38,10 +38,70 @@ def _require_windows(err_cls: type[HookError] = HookError) -> None:
 # ---------------------------------------------------------------------------
 
 
+_WIN32_FUNCS = None
+
+
+def _win32():
+    """Return (user32, gdi32) private WinDLL handles with explicit 64-bit prototypes."""
+    global _WIN32_FUNCS
+    _require_windows()
+    if _WIN32_FUNCS is not None:
+        return _WIN32_FUNCS
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    gdi32 = ctypes.WinDLL("gdi32", use_last_error=True)
+
+    user32.IsWindowVisible.argtypes = [W.HWND]
+    user32.IsWindowVisible.restype = W.BOOL
+    user32.GetClientRect.argtypes = [W.HWND, ctypes.POINTER(W.RECT)]
+    user32.GetClientRect.restype = W.BOOL
+    user32.GetWindowRect.argtypes = [W.HWND, ctypes.POINTER(W.RECT)]
+    user32.GetWindowRect.restype = W.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [W.HWND, ctypes.POINTER(W.DWORD)]
+    user32.GetWindowThreadProcessId.restype = W.DWORD
+    user32.GetClassNameW.argtypes = [W.HWND, W.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [W.HWND, W.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+    user32.EnumWindows.argtypes = [ctypes.c_void_p, W.LPARAM]
+    user32.EnumWindows.restype = W.BOOL
+    user32.SetProcessDPIAware.argtypes = []
+    user32.SetProcessDPIAware.restype = W.BOOL
+    user32.GetDC.argtypes = [W.HWND]
+    user32.GetDC.restype = W.HDC
+    user32.ReleaseDC.argtypes = [W.HWND, W.HDC]
+    user32.ReleaseDC.restype = ctypes.c_int
+    user32.PrintWindow.argtypes = [W.HWND, W.HDC, W.UINT]
+    user32.PrintWindow.restype = W.BOOL
+
+    gdi32.CreateCompatibleDC.argtypes = [W.HDC]
+    gdi32.CreateCompatibleDC.restype = W.HDC
+    gdi32.CreateCompatibleBitmap.argtypes = [W.HDC, ctypes.c_int, ctypes.c_int]
+    gdi32.CreateCompatibleBitmap.restype = W.HBITMAP
+    gdi32.SelectObject.argtypes = [W.HDC, W.HGDIOBJ]
+    gdi32.SelectObject.restype = W.HGDIOBJ
+    gdi32.DeleteObject.argtypes = [W.HGDIOBJ]
+    gdi32.DeleteObject.restype = W.BOOL
+    gdi32.DeleteDC.argtypes = [W.HDC]
+    gdi32.DeleteDC.restype = W.BOOL
+    gdi32.GetDIBits.argtypes = [
+        W.HDC,
+        W.HBITMAP,
+        W.UINT,
+        W.UINT,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        W.UINT,
+    ]
+    gdi32.GetDIBits.restype = ctypes.c_int
+
+    _WIN32_FUNCS = (user32, gdi32)
+    return _WIN32_FUNCS
+
+
 def _enum_top_windows() -> List[Tuple[int, int, str, str]]:
     """Return [(hwnd, pid, cls_name, title)] for visible non-zero top-level windows."""
-    _require_windows()
-    user32 = ctypes.windll.user32
+    user32, _gdi32 = _win32()
     results: List[Tuple[int, int, str, str]] = []
 
     @ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
@@ -49,8 +109,7 @@ def _enum_top_windows() -> List[Tuple[int, int, str, str]]:
         if not user32.IsWindowVisible(hwnd):
             return True
         rect = W.RECT()
-        user32.GetClientRect(hwnd, ctypes.byref(rect))
-        if rect.right <= 0 or rect.bottom <= 0:
+        if not user32.GetClientRect(hwnd, ctypes.byref(rect)) or rect.right <= 0 or rect.bottom <= 0:
             return True
         pid = W.DWORD()
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
@@ -102,9 +161,10 @@ def find_client_hwnd(
             continue
         area = 0
         try:
+            user32, _gdi32 = _win32()
             r = W.RECT()
-            ctypes.windll.user32.GetClientRect(hwnd, ctypes.byref(r))
-            area = int(r.right * r.bottom)
+            if user32.GetClientRect(hwnd, ctypes.byref(r)):
+                area = int(r.right * r.bottom)
         except Exception:
             pass
         score = area + (1_000_000_000 if cls_name == "POEWindowClass" else 0)
@@ -119,11 +179,9 @@ def find_client_hwnd(
 
 def capture_window_png(hwnd: int, out_path: Path, *, flags: int = 3) -> Path:
     """Capture a background window via Win32 PrintWindow (PW_CLIENTONLY | PW_RENDERFULLCONTENT)."""
-    _require_windows()
+    user32, gdi32 = _win32()
     from PIL import Image
 
-    user32 = ctypes.windll.user32
-    gdi32 = ctypes.windll.gdi32
     try:
         user32.SetProcessDPIAware()
     except Exception:
@@ -131,29 +189,47 @@ def capture_window_png(hwnd: int, out_path: Path, *, flags: int = 3) -> Path:
 
     rect = W.RECT()
     if flags & 1:
-        user32.GetClientRect(hwnd, ctypes.byref(rect))
+        if not user32.GetClientRect(hwnd, ctypes.byref(rect)):
+            raise HookError(f"GetClientRect failed for hwnd=0x{hwnd:x}")
     else:
-        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
+            raise HookError(f"GetWindowRect failed for hwnd=0x{hwnd:x}")
         rect = W.RECT(0, 0, rect.right - rect.left, rect.bottom - rect.top)
     w, h = int(rect.right), int(rect.bottom)
     if w <= 0 or h <= 0:
         raise HookError(f"Window 0x{hwnd:x} has empty client rect ({w}x{h})")
 
     dc = user32.GetDC(hwnd)
-    mdc = gdi32.CreateCompatibleDC(dc)
-    bmp = gdi32.CreateCompatibleBitmap(dc, w, h)
-    old = gdi32.SelectObject(mdc, bmp)
+    if not dc:
+        raise HookError(f"GetDC failed for hwnd=0x{hwnd:x}")
+    mdc = None
+    bmp = None
+    old = None
     try:
+        mdc = gdi32.CreateCompatibleDC(dc)
+        if not mdc:
+            raise HookError(f"CreateCompatibleDC failed for hwnd=0x{hwnd:x}")
+        bmp = gdi32.CreateCompatibleBitmap(dc, w, h)
+        if not bmp:
+            raise HookError(f"CreateCompatibleBitmap failed for hwnd=0x{hwnd:x} ({w}x{h})")
+        old = gdi32.SelectObject(mdc, bmp)
+        if not old:
+            raise HookError(f"SelectObject failed for hwnd=0x{hwnd:x}")
         ok = user32.PrintWindow(hwnd, mdc, flags)
         if not ok:
             raise HookError(f"PrintWindow failed for hwnd=0x{hwnd:x}")
         bi = (ctypes.c_uint32 * 10)(40, w, (-h) & 0xFFFFFFFF, 1 | (32 << 16), 0, 0, 0, 0, 0, 0)
         buf = ctypes.create_string_buffer(w * h * 4)
-        gdi32.GetDIBits(mdc, bmp, 0, h, buf, bi, 0)
+        scanlines = gdi32.GetDIBits(mdc, bmp, 0, h, buf, bi, 0)
+        if scanlines <= 0:
+            raise HookError(f"GetDIBits failed for hwnd=0x{hwnd:x}")
     finally:
-        gdi32.SelectObject(mdc, old)
-        gdi32.DeleteObject(bmp)
-        gdi32.DeleteDC(mdc)
+        if mdc and old:
+            gdi32.SelectObject(mdc, old)
+        if bmp:
+            gdi32.DeleteObject(bmp)
+        if mdc:
+            gdi32.DeleteDC(mdc)
         user32.ReleaseDC(hwnd, dc)
 
     img = Image.frombuffer("RGBA", (w, h), buf, "raw", "BGRA", 0, 1).convert("RGB")
@@ -209,7 +285,11 @@ class ScreenshotHook:
         self._q.put((label, time.monotonic() + delay))
 
     def _grab(self, tag: str) -> Optional[Path]:
-        found = find_client_hwnd(pid=self.pid, client_dir=self.client_dir)
+        try:
+            found = find_client_hwnd(pid=self.pid, client_dir=self.client_dir)
+        except Exception as exc:
+            log.warning("[shots] window lookup failed (%s): %s", tag, exc)
+            return None
         if found is None:
             return None
         hwnd, _wpid = found
@@ -286,8 +366,11 @@ def _set_app_render_endpoint(comtypes, pid: int, endpoint_id: str) -> None:
     class HSTRING_HEADER(ctypes.Structure):
         _fields_ = [("Reserved", ctypes.c_byte * 24)]
 
-    combase = ctypes.windll.combase
-    combase.RoInitialize(1)
+    combase = ctypes.WinDLL("combase")
+    combase.RoInitialize.argtypes = [ctypes.c_int]
+    combase.RoInitialize.restype = ctypes.HRESULT
+    combase.RoUninitialize.argtypes = []
+    combase.RoUninitialize.restype = None
     combase.WindowsCreateStringReference.argtypes = [
         W.LPCWSTR,
         W.UINT,
@@ -302,6 +385,12 @@ def _set_app_render_endpoint(comtypes, pid: int, endpoint_id: str) -> None:
     ]
     combase.RoGetActivationFactory.restype = ctypes.HRESULT
 
+    hr_ro = combase.RoInitialize(1)
+    # S_OK (0) / S_FALSE (1) require matching RoUninitialize; RPC_E_CHANGED_MODE (0x80010106) means already init.
+    ro_initialized = hr_ro in (0, 1)
+    if hr_ro < 0 and (hr_ro & 0xFFFFFFFF) != 0x80010106:
+        raise AudioHookError(f"RoInitialize failed hr=0x{hr_ro & 0xFFFFFFFF:08x}")
+
     def hstr(s: str):
         # Keep the backing wchar_t buffer alive alongside HSTRING_HEADER:
         # WindowsCreateStringReference stores the pointer without copying, and
@@ -311,7 +400,7 @@ def _set_app_render_endpoint(comtypes, pid: int, endpoint_id: str) -> None:
         h = ctypes.c_void_p()
         hr = combase.WindowsCreateStringReference(buf, len(s), ctypes.byref(hdr), ctypes.byref(h))
         if hr < 0:
-            raise OSError(f"WindowsCreateStringReference failed hr=0x{hr & 0xFFFFFFFF:08x}")
+            raise AudioHookError(f"WindowsCreateStringReference failed hr=0x{hr & 0xFFFFFFFF:08x}")
         return h, hdr, buf
 
     def _release_com(ptr: ctypes.c_void_p) -> None:
@@ -322,10 +411,10 @@ def _set_app_render_endpoint(comtypes, pid: int, endpoint_id: str) -> None:
             )
             rel(ptr)
 
-    cls_h, _hdr_cls, _buf_cls = hstr("Windows.Media.Internal.AudioPolicyConfig")
     unk = ctypes.c_void_p()
     fac = ctypes.c_void_p()
     try:
+        cls_h, _hdr_cls, _buf_cls = hstr("Windows.Media.Internal.AudioPolicyConfig")
         hr = combase.RoGetActivationFactory(cls_h, ctypes.byref(IID_IInspectable), ctypes.byref(unk))
         if hr < 0 or not unk.value:
             raise AudioHookError(f"RoGetActivationFactory AudioPolicyConfig failed hr=0x{hr & 0xFFFFFFFF:08x}")
@@ -356,6 +445,8 @@ def _set_app_render_endpoint(comtypes, pid: int, endpoint_id: str) -> None:
     finally:
         _release_com(fac)
         _release_com(unk)
+        if ro_initialized:
+            combase.RoUninitialize()
 
 
 class AudioCaptureHook:
@@ -384,46 +475,69 @@ class AudioCaptureHook:
         self._guard_thread: Optional[threading.Thread] = None
         self._stream = None
         self._wav: Optional[wave.Wave_write] = None
+        self._wav_lock = threading.Lock()
+        self._pids_lock = threading.Lock()
         self._cable_render_id: Optional[str] = None
         self._sd_cap_idx: Optional[int] = None
         self._deps = None
 
+    def _require_target_scope(self) -> None:
+        if self.pid is None and self.client_dir is None:
+            raise AudioHookError(
+                "AudioCaptureHook requires pid or client_dir for fail-closed per-PID routing"
+            )
+
     def preflight(self) -> Tuple[str, int]:
+        self._require_target_scope()
         comtypes, _np, sd, AudioUtilities, EDataFlow, _ERole = _ensure_audio_deps()
         self._deps = (comtypes, _np, sd, AudioUtilities, EDataFlow)
 
+        coinit = False
         try:
             comtypes.CoInitialize()
+            coinit = True
         except Exception:
             pass
 
-        def _active(flow: int):
-            col = AudioUtilities.GetDeviceEnumerator().EnumAudioEndpoints(flow, 1)
-            out = []
-            for i in range(col.GetCount()):
-                imm = col.Item(i)
-                out.append((imm.GetId(), AudioUtilities.CreateDevice(imm).FriendlyName, imm))
-            return out
+        try:
+            def _active(flow: int):
+                col = AudioUtilities.GetDeviceEnumerator().EnumAudioEndpoints(flow, 1)
+                out = []
+                for i in range(col.GetCount()):
+                    imm = col.Item(i)
+                    out.append((imm.GetId(), AudioUtilities.CreateDevice(imm).FriendlyName, imm))
+                return out
 
-        renders = [eid for eid, name, _ in _active(0) if name == CABLE_RENDER_LABEL]
-        captures = [eid for eid, name, _ in _active(1) if name == CABLE_CAPTURE_LABEL]
-        if len(renders) != 1:
-            raise AudioHookError(f"Expected 1 active {CABLE_RENDER_LABEL!r}, found {len(renders)}")
-        if len(captures) != 1:
-            raise AudioHookError(f"Expected 1 active {CABLE_CAPTURE_LABEL!r}, found {len(captures)}")
+            renders = [eid for eid, name, _ in _active(0) if name == CABLE_RENDER_LABEL]
+            captures = [eid for eid, name, _ in _active(1) if name == CABLE_CAPTURE_LABEL]
+            if len(renders) != 1:
+                raise AudioHookError(f"Expected 1 active {CABLE_RENDER_LABEL!r}, found {len(renders)}")
+            if len(captures) != 1:
+                raise AudioHookError(f"Expected 1 active {CABLE_CAPTURE_LABEL!r}, found {len(captures)}")
 
-        sd_caps = [
-            d["index"] for d in sd.query_devices()
-            if d["name"] == CABLE_CAPTURE_LABEL
-            and d["max_input_channels"] >= 2
-            and sd.query_hostapis(d["hostapi"])["name"] == "Windows WASAPI"
-        ]
-        if len(sd_caps) != 1:
-            raise AudioHookError(f"Expected 1 WASAPI capture device for {CABLE_CAPTURE_LABEL!r}, found {len(sd_caps)}")
+            try:
+                sd_caps = [
+                    d["index"] for d in sd.query_devices()
+                    if d["name"] == CABLE_CAPTURE_LABEL
+                    and d["max_input_channels"] >= 2
+                    and sd.query_hostapis(d["hostapi"])["name"] == "Windows WASAPI"
+                ]
+            except Exception as exc:
+                raise AudioHookError(f"Failed querying audio devices: {exc}") from exc
+            if len(sd_caps) != 1:
+                raise AudioHookError(
+                    f"Expected 1 WASAPI capture device for {CABLE_CAPTURE_LABEL!r}, found {len(sd_caps)}"
+                )
 
-        self._cable_render_id = renders[0]
-        self._sd_cap_idx = sd_caps[0]
-        return renders[0], sd_caps[0]
+            self._cable_render_id = renders[0]
+            self._sd_cap_idx = sd_caps[0]
+            return renders[0], sd_caps[0]
+        finally:
+            if coinit:
+                try:
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass
 
     def _matching_client_pids(self) -> List[int]:
         import psutil
@@ -442,37 +556,66 @@ class AudioCaptureHook:
                 pass
         return pids
 
+    def _fail_closed(self, reason: str, pids: set[int]) -> None:
+        import psutil
+
+        self.stray_session_detected = reason
+        log.error("[audio] FAIL-CLOSED: %s", reason)
+        for p in pids:
+            try:
+                psutil.Process(p).kill()
+            except psutil.Error:
+                pass
+        self._stop.set()
+        if self.on_fail_closed is not None:
+            self.on_fail_closed(reason)
+
     def start(self) -> None:
+        self._require_target_scope()
         _render_id, cap_idx = self.preflight()
         comtypes, np, sd, _AudioUtilities, _EDataFlow = self._deps
 
         for p in self._matching_client_pids():
             _set_app_render_endpoint(comtypes, p, self._cable_render_id)
-            if p not in self.routed_pids:
-                self.routed_pids.append(p)
+            with self._pids_lock:
+                if p not in self.routed_pids:
+                    self.routed_pids.append(p)
 
         self.wav_path.parent.mkdir(parents=True, exist_ok=True)
-        self._wav = wave.open(str(self.wav_path), "wb")
-        self._wav.setnchannels(self.channels)
-        self._wav.setsampwidth(2)  # 16-bit PCM
-        self._wav.setframerate(self.samplerate)
-        wav_lock = threading.Lock()
+        wav_fp = wave.open(str(self.wav_path), "wb")
+        wav_fp.setnchannels(self.channels)
+        wav_fp.setsampwidth(2)  # 16-bit PCM
+        wav_fp.setframerate(self.samplerate)
+        with self._wav_lock:
+            self._wav = wav_fp
 
         def audio_cb(indata, frames, _time_info, _status):
             pcm = np.clip(indata * 32767.0, -32768.0, 32767.0).astype(np.int16)
-            with wav_lock:
+            with self._wav_lock:
                 if self._wav is not None:
                     self._wav.writeframes(pcm.tobytes())
                     self.frames_written += frames
 
-        self._stream = sd.InputStream(
-            device=cap_idx,
-            samplerate=self.samplerate,
-            channels=self.channels,
-            dtype="float32",
-            callback=audio_cb,
-        )
-        self._stream.start()
+        try:
+            stream = sd.InputStream(
+                device=cap_idx,
+                samplerate=self.samplerate,
+                channels=self.channels,
+                dtype="float32",
+                callback=audio_cb,
+            )
+            stream.start()
+            self._stream = stream
+        except (sd.PortAudioError, OSError) as exc:
+            with self._wav_lock:
+                if self._wav is not None:
+                    try:
+                        self._wav.close()
+                    except Exception:
+                        pass
+                    self._wav = None
+            raise AudioHookError(f"Failed starting WASAPI capture stream: {exc}") from exc
+
         self._stop.clear()
         self._guard_thread = threading.Thread(target=self._guard_loop, name="capture-replay-audioguard", daemon=True)
         self._guard_thread.start()
@@ -483,80 +626,90 @@ class AudioCaptureHook:
         import psutil
         from pycaw.pycaw import IAudioSessionControl2, IAudioSessionManager2, ISimpleAudioVolume
 
+        coinit = False
         try:
             comtypes.CoInitialize()
+            coinit = True
         except Exception:
             pass
 
-        enum_dev = AudioUtilities.GetDeviceEnumerator()
-        mgrs: Dict[str, Tuple[str, object]] = {}
+        try:
+            enum_dev = AudioUtilities.GetDeviceEnumerator()
+            mgrs: Dict[str, Tuple[str, object]] = {}
+            consecutive_enum_errors = 0
 
-        while not self._stop.is_set():
-            pids = set(self._matching_client_pids())
-            for p in pids:
-                if p not in self.routed_pids:
-                    try:
-                        _set_app_render_endpoint(comtypes, p, self._cable_render_id)
-                        self.routed_pids.append(p)
-                        log.info("[audio] routed pid=%d -> %s", p, CABLE_RENDER_LABEL)
-                    except Exception as exc:
-                        log.warning("[audio] failed routing pid=%d: %s", p, exc)
-
-            try:
-                col = enum_dev.EnumAudioEndpoints(0, 1)
-                active_ids = set()
-                for i in range(col.GetCount()):
-                    imm = col.Item(i)
-                    eid = imm.GetId()
-                    active_ids.add(eid)
-                    if eid not in mgrs:
-                        name = AudioUtilities.CreateDevice(imm).FriendlyName
-                        mgr = imm.Activate(
-                            IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None
-                        ).QueryInterface(IAudioSessionManager2)
-                        mgrs[eid] = (name, mgr)
-
-                if self._cable_render_id not in active_ids:
-                    self.stray_session_detected = f"{CABLE_RENDER_LABEL!r} stopped being active"
-                    log.error("[audio] FAIL-CLOSED: %s", self.stray_session_detected)
-                    for p in pids:
+            while not self._stop.is_set():
+                pids = set(self._matching_client_pids())
+                with self._pids_lock:
+                    self.routed_pids = [p for p in self.routed_pids if p in pids]
+                    already_routed = set(self.routed_pids)
+                for p in pids:
+                    if p not in already_routed:
                         try:
-                            psutil.Process(p).kill()
-                        except psutil.Error:
-                            pass
-                    self._stop.set()
-                    if self.on_fail_closed is not None:
-                        self.on_fail_closed(self.stray_session_detected)
-                    return
+                            _set_app_render_endpoint(comtypes, p, self._cable_render_id)
+                            with self._pids_lock:
+                                if p not in self.routed_pids:
+                                    self.routed_pids.append(p)
+                            log.info("[audio] routed pid=%d -> %s", p, CABLE_RENDER_LABEL)
+                        except Exception as exc:
+                            self._fail_closed(f"failed routing pid={p} to VB-CABLE: {exc}", pids)
+                            return
 
-                if pids:
-                    for eid in active_ids:
-                        if eid == self._cable_render_id:
-                            continue
-                        name, mgr = mgrs[eid]
-                        se = mgr.GetSessionEnumerator()
-                        for idx in range(se.GetCount()):
-                            ctrl = se.GetSession(idx).QueryInterface(IAudioSessionControl2)
-                            spid = ctrl.GetProcessId()
-                            if spid in pids:
-                                try:
-                                    ctrl.QueryInterface(ISimpleAudioVolume).SetMute(1, None)
-                                except Exception:
-                                    pass
-                                try:
-                                    psutil.Process(spid).kill()
-                                except psutil.Error:
-                                    pass
-                                self.stray_session_detected = f"pid={spid} rendered to {name!r} instead of VB-CABLE"
-                                log.error("[audio] FAIL-CLOSED: %s", self.stray_session_detected)
-                                self._stop.set()
-                                if self.on_fail_closed is not None:
-                                    self.on_fail_closed(self.stray_session_detected)
-                                return
-            except Exception:
-                pass
+                try:
+                    col = enum_dev.EnumAudioEndpoints(0, 1)
+                    active_ids = set()
+                    for i in range(col.GetCount()):
+                        imm = col.Item(i)
+                        eid = imm.GetId()
+                        active_ids.add(eid)
+                        if eid not in mgrs:
+                            name = AudioUtilities.CreateDevice(imm).FriendlyName
+                            mgr = imm.Activate(
+                                IAudioSessionManager2._iid_, comtypes.CLSCTX_ALL, None
+                            ).QueryInterface(IAudioSessionManager2)
+                            mgrs[eid] = (name, mgr)
 
-            self._stop.wait(0.02)
+                    for stale in [eid for eid in mgrs if eid not in active_ids]:
+                        del mgrs[stale]
+
+                    if self._cable_render_id not in active_ids:
+                        self._fail_closed(f"{CABLE_RENDER_LABEL!r} stopped being active", pids)
+                        return
+
+                    if pids:
+                        for eid in active_ids:
+                            if eid == self._cable_render_id:
+                                continue
+                            name, mgr = mgrs[eid]
+                            se = mgr.GetSessionEnumerator()
+                            for idx in range(se.GetCount()):
+                                ctrl = se.GetSession(idx).QueryInterface(IAudioSessionControl2)
+                                spid = ctrl.GetProcessId()
+                                if spid in pids:
+                                    try:
+                                        ctrl.QueryInterface(ISimpleAudioVolume).SetMute(1, None)
+                                    except Exception:
+                                        pass
+                                    self._fail_closed(
+                                        f"pid={spid} rendered to {name!r} instead of VB-CABLE",
+                                        pids,
+                                    )
+                                    return
+                    consecutive_enum_errors = 0
+                except Exception as exc:
+                    consecutive_enum_errors += 1
+                    log.warning("[audio] guard enumeration error (%d): %s", consecutive_enum_errors, exc)
+                    if consecutive_enum_errors >= 3:
+                        self._fail_closed(f"audio guard enumeration failed repeatedly: {exc}", pids)
+                        return
+
+                self._stop.wait(0.02)
+        finally:
+            if coinit:
+                try:
+                    comtypes.CoUninitialize()
+                except Exception:
+                    pass
 
     def stop(self) -> None:
         self._stop.set()
@@ -570,9 +723,10 @@ class AudioCaptureHook:
             except Exception:
                 pass
             self._stream = None
-        if self._wav is not None:
-            try:
-                self._wav.close()
-            except Exception:
-                pass
-            self._wav = None
+        with self._wav_lock:
+            if self._wav is not None:
+                try:
+                    self._wav.close()
+                except Exception:
+                    pass
+                self._wav = None

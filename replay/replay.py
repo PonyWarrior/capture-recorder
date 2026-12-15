@@ -225,9 +225,13 @@ def cmd_serve(args: argparse.Namespace) -> int:
     shots_hook: ScreenshotHook | None = None
     audio_hook: AudioCaptureHook | None = None
     event_listeners = []
+    inferred_client_dir: Optional[Path] = None
+    if args.client_exe:
+        ce = Path(args.client_exe)
+        inferred_client_dir = ce if ce.is_dir() else ce.parent
 
     if args.shots_dir:
-        shots_client = Path(args.shots_client_dir) if args.shots_client_dir else None
+        shots_client = Path(args.shots_client_dir) if args.shots_client_dir else inferred_client_dir
         shots_hook = ScreenshotHook(
             Path(args.shots_dir),
             client_dir=shots_client,
@@ -272,7 +276,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     server = ReplayServer(cfg)
     if args.audio_out:
-        audio_client = Path(args.audio_client_dir) if args.audio_client_dir else None
+        audio_client = Path(args.audio_client_dir) if args.audio_client_dir else inferred_client_dir
         audio_hook = AudioCaptureHook(
             Path(args.audio_out),
             client_dir=audio_client,

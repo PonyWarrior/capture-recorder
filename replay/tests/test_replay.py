@@ -43,7 +43,7 @@ from replay.crypto import (
     verify_opening_digest,
 )
 from replay.hooks import AudioCaptureHook, AudioHookError
-from replay.loader import ReplayPacket, extract_zone_packets, load_capture, parse_zone_spec
+from replay.loader import ReplayPacket, _try_parse_char_hint, extract_zone_packets, load_capture, parse_zone_spec
 from replay.patch_client import (
     PROFILE_329D,
     PROFILE_330E,
@@ -599,7 +599,7 @@ class LoopbackIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(struct.unpack(">H", await ir0.readexactly(2))[0], INST_S2C_ACK)
                 ic0 = ConnectionCiphers(k0, is_client=True)
 
-                coalesced = (b"\x02\xdd" + b"\x00" * 876) + struct.pack(">HBI", INST_C2S_PING, 1, 0)
+                coalesced = (b"\x02\xdd" + struct.pack(">H", 874) + b"\x00" * 874) + struct.pack(">HBI", INST_C2S_PING, 1, 0)
                 iw0.write(ic0.send.process(coalesced))
                 await iw0.drain()
 
@@ -894,26 +894,50 @@ class PatchAndCliTests(unittest.TestCase):
         buf[PROFILE_329D.opening_digest_prefix_offset : PROFILE_329D.opening_digest_prefix_offset + 8] = OPENING_DIGEST_KEY_PREFIX
         buf[PROFILE_329D.der_offset : PROFILE_329D.der_offset + len(PROFILE_329D.der_prefix)] = PROFILE_329D.der_prefix
         buf[PROFILE_329D.client_static_private_offset : PROFILE_329D.client_static_private_offset + STATIC_LEN] = cli_priv.to_bytes(STATIC_LEN, "big")
-        for cp in PROFILE_329D.code_patches:
+        for cp in PROFILE_329D.code_patches + PROFILE_329D.loose_file_code_patches:
             buf[cp.offset : cp.offset + len(cp.expected)] = cp.expected
         orig = bytes(buf)
 
         prof = ClientPatchProfile(**{**PROFILE_329D.__dict__, "exe_sha256": hashlib.sha256(orig).hexdigest()})
-        patched = patch_exe_bytes(orig, syn_keys, prof)
-        verify_patched_bytes(patched, syn_keys, orig_bytes=orig, profile=prof)
-        self.assertEqual(patched[0xFB826 : 0xFB826 + 6], bytes.fromhex("e92c01000090"))
-        self.assertEqual(patched[0x28F2621 : 0x28F2621 + 2], bytes.fromhex("b001"))
+        patched_ggpk = patch_exe_bytes(orig, syn_keys, prof, loose_files=False)
+        verify_patched_bytes(patched_ggpk, syn_keys, orig_bytes=orig, profile=prof, loose_files=False)
+        self.assertEqual(patched_ggpk[0xDF8410 : 0xDF8410 + 5], bytes.fromhex("31c0c39090"))
+        self.assertEqual(patched_ggpk[0xF7980 : 0xF7980 + 6], bytes.fromhex("e90802000090"))
+        self.assertEqual(patched_ggpk[0xFB9DE : 0xFB9DE + 6], bytes.fromhex("e97713000090"))
+        self.assertEqual(patched_ggpk[0xFB826 : 0xFB826 + 6], bytes.fromhex("0f852b010000"))
+
+        patched_loose = patch_exe_bytes(orig, syn_keys, prof, loose_files=True)
+        verify_patched_bytes(patched_loose, syn_keys, orig_bytes=orig, profile=prof, loose_files=True)
+        self.assertEqual(patched_loose[0xFB826 : 0xFB826 + 6], bytes.fromhex("e92c01000090"))
+        self.assertEqual(patched_loose[0x28F2621 : 0x28F2621 + 2], bytes.fromhex("b001"))
+
+        with self.assertRaises(PatchError):
+            patch_exe_bytes(b"", syn_keys, prof)
+        with self.assertRaises(PatchError):
+            verify_patched_bytes(b"", syn_keys, profile=prof)
+        bad_orig = bytearray(orig)
+        bad_orig[0] ^= 0xFF
+        with self.assertRaises(PatchError):
+            verify_patched_bytes(patched_loose, syn_keys, orig_bytes=bytes(bad_orig), profile=prof)
 
         with tempfile.TemporaryDirectory() as tmp:
             src_dir = Path(tmp) / "src"
             dst_dir = Path(tmp) / "dst"
             src_dir.mkdir()
+            (src_dir / "Bundles2").mkdir()
             (src_dir / "Game.exe").write_bytes(orig)
+            (src_dir / "PathOfExile.exe").write_bytes(b"retail")
             (src_dir / "gateway_list.txt").write_bytes(b"\xff\xfe" + "EU;EU;ams:20484;eu;false\r\n".encode("utf-16-le"))
             out_exe = prepare_scratch_client(src_dir, dst_dir, syn_keys, profile=prof)
             self.assertEqual(out_exe.name, "Game.exe")
-            self.assertEqual(out_exe.read_bytes(), patched)
+            self.assertEqual(out_exe.read_bytes(), patched_loose)
             self.assertEqual((src_dir / "Game.exe").read_bytes(), orig)
+            self.assertFalse((dst_dir / "PathOfExile.exe").exists())
+
+            with self.assertRaises(PatchError):
+                prepare_scratch_client(src_dir / "Game.exe", dst_dir, syn_keys, profile=prof)
+            with self.assertRaises(PatchError):
+                prepare_scratch_client(src_dir, Path(tmp), syn_keys, profile=prof)
 
     def test_wire_329_and_330_layouts_and_zone_spec(self) -> None:
         key64 = bytes(range(64))
@@ -1025,11 +1049,247 @@ class PatchAndCliTests(unittest.TestCase):
 
     def test_audio_hook_fail_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            hook = AudioCaptureHook(Path(tmp) / "out.wav")
+            # Missing pid and client_dir must ALWAYS fail closed before touching audio devices.
+            unscoped = AudioCaptureHook(Path(tmp) / "out.wav")
+            with self.assertRaises(AudioHookError):
+                unscoped.preflight()
+            with self.assertRaises(AudioHookError):
+                unscoped.start()
+
+            scoped = AudioCaptureHook(Path(tmp) / "out2.wav", client_dir=Path(tmp))
+            if os.name != "nt":
+                with self.assertRaises(AudioHookError):
+                    scoped.preflight()
+            else:
+                try:
+                    render_id, cap_idx = scoped.preflight()
+                    self.assertIsInstance(render_id, str)
+                    self.assertIsInstance(cap_idx, int)
+                except AudioHookError:
+                    pass
+
+    def test_char_list_b49_b4a_and_loader_crypto_hardening(self) -> None:
+        pkt = encode_char_list(
+            PROTOS["3.30"],
+            name="Witchy",
+            league="Mirage",
+            class_byte=3,
+            level=77,
+            dead=1,
+        )
+        hint = _try_parse_char_hint(pkt)
+        self.assertIsNotNone(hint)
+        self.assertEqual((hint.name, hint.league, hint.class_byte, hint.level), ("Witchy", "Mirage", 3, 77))
+
+        # Out-of-range UTF-32 codepoint in WireReader.wstr must not crash with ValueError
+        bad_wstr = b"\x00\x01\xc0\xff\xff\xff\x7f"
+        self.assertEqual(WireReader(bad_wstr).wstr(), "\ufffd")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Multi-part glob escaping with brackets in filename
+            p1 = Path(tmp) / "cap[1].jsonl"
+            p2 = Path(tmp) / "cap[1]-part2.jsonl"
+            area0 = (
+                WireWriter().u16(0x001D).u32(1).u16(0x95B0).wstr("").u32(7)
+                .fixed(b"\x03\x00\x02\x23\x00\x00\x00", 7).u8(5).to_bytes()
+            )
+            p1.write_text(
+                json.dumps({"seq": 1, "t": 10, "dir": "C2S", "conn": 2, "len": 4, "hex": "000f0000"}) + "\n"
+                + json.dumps({"seq": 2, "t": 200, "dir": "S2C", "conn": 2, "len": len(area0), "hex": area0.hex()}) + "\n",
+                encoding="utf-8",
+            )
+            # Out-of-order timestamp (150 < 200) must not shrink end_ms
+            p2.write_text(
+                json.dumps({"seq": 3, "t": 150, "dir": "S2C", "conn": 2, "len": 4, "hex": "00200001"}) + "\n",
+                encoding="utf-8",
+            )
+            cap_brackets = load_capture(p1)
+            self.assertEqual(len(cap_brackets.paths), 2)
+            self.assertEqual(cap_brackets.zones[0].duration_ms, 0)
+
+            # 2) Late-attached 3.30 login 0x001D (LeagueList) must NOT be misclassified as AreaInstance
+            late = Path(tmp) / "late.jsonl"
+            league_pkt = encode_league_list(PROTOS["3.30"], 1700000000, "Standard")
+            char_pkt = encode_char_list(PROTOS["3.30"], name="LateHero", league="Standard", class_byte=5, level=64, dead=1)
+            late.write_text(
+                json.dumps({"seq": 1, "t": 10, "dir": "S2C", "conn": 1, "len": len(league_pkt), "hex": league_pkt.hex()}) + "\n"
+                + json.dumps({"seq": 2, "t": 20, "dir": "S2C", "conn": 1, "len": len(char_pkt), "hex": char_pkt.hex()}) + "\n"
+                + json.dumps({"seq": 3, "t": 30, "dir": "C2S", "conn": 2, "len": 4, "hex": "000f0000"}) + "\n"
+                + json.dumps({"seq": 4, "t": 40, "dir": "S2C", "conn": 2, "len": len(area0), "hex": area0.hex()}) + "\n",
+                encoding="utf-8",
+            )
+            cap_late = load_capture(late)
+            self.assertEqual(len(cap_late.zones), 1)
+            self.assertEqual((cap_late.character.name, cap_late.character.class_byte, cap_late.character.level), ("LateHero", 5, 64))
+
+            # 3) Malformed hex / HNC mask JSON raise clean ValueError
+            bad_cap = Path(tmp) / "bad.jsonl"
+            bad_cap.write_text(json.dumps({"seq": 1, "t": 0, "dir": "S2C", "conn": 2, "len": 2, "hex": "zzzz"}) + "\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_capture(bad_cap)
+
+            bad_hnc = Path(tmp) / "bad_hnc.bin"
+            bad_hnc.write_bytes(b"\xff\xfe\xfd")
+            with self.assertRaises(ValueError):
+                load_hnc_mask(bad_hnc)
+
+
+class AsyncHardeningTests(unittest.IsolatedAsyncioTestCase):
+    async def test_329_coalesced_0x02cd_split_and_stop_with_open_clients(self) -> None:
+        keys, cli_static_priv = LoginKeys.generate_ephemeral()
+        pkts = [ReplayPacket(seq=1, offset_ms=0, payload=b"\x00\x1d\x00\x01")]
+        cfg = ReplayConfig(
+            packets=pkts,
+            area_hash=0x95B0,
+            keys=keys,
+            protocol="3.29",
+            auth_port=0,
+            instance_port=0,
+            control_port=0,
+            hold=True,
+        )
+        srv = ReplayServer(cfg)
+        serve_task = asyncio.create_task(srv.serve_forever())
+        while not srv.control_port:
+            await asyncio.sleep(0.01)
+
+        ar, aw = await asyncio.open_connection("127.0.0.1", srv.auth_port)
+        cr, cw = await asyncio.open_connection("127.0.0.1", srv.control_port)
+        iw = None
+        try:
+            cli_eph_priv = 2 + secrets.randbelow(EPH_Q - 2)
+            cli_eph_pub = pow(EPH_G, cli_eph_priv, EPH_P).to_bytes(EPH_LEN, "big")
+            aw.write(encode_key_exchange(cli_eph_pub, b""))
+            await aw.drain()
+            raw_kx = await ar.readexactly(2 + 2 + EPH_LEN + 2 + 2 * keys.sig_half_len)
+            r = WireReader(raw_kx); r.u16()
+            km = client_dh2_key_material(cli_static_priv, keys.server_static_public, cli_eph_priv, r.blob())
+            ac = ConnectionCiphers(km, is_client=True)
+            aw.write(ac.send.process(WireWriter().u16(PROTOS["3.29"].c2s_play).u8(0x40).u32(0).to_bytes()))
+            await aw.drain()
+            rr = WireReader(ac.recv.process(await ar.read(4096)))
+            rr.u16(); h, p, ip = rr.str(), rr.u16(), rr.u32()
+            rr.u16(); t = rr.u32(); k = rr.fixed(64); d = rr.fixed(8)
+
+            ir, iw = await asyncio.open_connection(h, p)
+            iw.write(encode_instance_opening(t, compute_opening_digest(d, int(time.time())), address=ip))
+            await iw.drain()
+            self.assertEqual(struct.unpack(">H", await ir.readexactly(2))[0], INST_S2C_ACK)
+            ic = ConnectionCiphers(k, is_client=True)
+
+            # 3.29 C2S 0x0083 (3 bytes) + split 0x02CD (4 + 20 bytes) + 0x001B ping (7 bytes)
+            ack_frame = b"\x02\xcd" + struct.pack(">H", 20) + b"\xaa" * 20
+            part1 = b"\x00\x83\x01" + ack_frame[:10]
+            part2 = ack_frame[10:] + struct.pack(">HBI", INST_C2S_PING, 1, 0)
+            iw.write(ic.send.process(part1))
+            await iw.drain()
+            await asyncio.sleep(0.02)
+            iw.write(ic.send.process(part2))
+            await iw.drain()
+
+            buf = bytearray()
+            while len(buf) < len(pkts[0].payload) + 10:
+                buf.extend(ic.recv.process(await asyncio.wait_for(ir.read(4096), timeout=2.0)))
+            self.assertEqual(srv.stats["c2s_pings_answered"], 1)
+
+            # Cross-thread apply_control_command must dispatch onto event loop cleanly
+            resp = await asyncio.wait_for(asyncio.to_thread(srv.apply_control_command, "status"), timeout=2.0)
+            self.assertTrue(resp["ok"])
+
+            # Oversized control line (>64 KiB) returns clean JSON error instead of crashing handler
+            cr_big, cw_big = await asyncio.open_connection("127.0.0.1", srv.control_port)
             try:
-                hook.preflight()
-            except AudioHookError:
-                pass
+                cw_big.write(b"x" * 70000 + b"\n")
+                await cw_big.drain()
+                err_resp = json.loads((await asyncio.wait_for(cr_big.readline(), timeout=2.0)).decode("utf-8"))
+                self.assertFalse(err_resp["ok"])
+            finally:
+                cw_big.close()
+                await cw_big.wait_closed()
+
+            # Stop while auth, instance (hold=True), and control sockets remain open
+            await asyncio.wait_for(srv.stop(), timeout=2.0)
+            await asyncio.wait_for(serve_task, timeout=2.0)
+        finally:
+            for w in (aw, cw, iw):
+                if w is not None:
+                    w.close()
+            if not serve_task.done():
+                serve_task.cancel()
+                await asyncio.gather(serve_task, return_exceptions=True)
+
+    async def test_pause_after_seek_eof_paused_and_single_zone_loop(self) -> None:
+        keys, cli_static_priv = LoginKeys.generate_ephemeral()
+        pkts = [
+            ReplayPacket(seq=1, offset_ms=0, payload=b"\x00\x1d\x00\x01"),
+            ReplayPacket(seq=2, offset_ms=250, payload=b"\x00\x21\x00\x02"),
+        ]
+        cfg = ReplayConfig(
+            packets=pkts,
+            area_hash=0x95B0,
+            keys=keys,
+            protocol="3.30",
+            auth_port=0,
+            instance_port=0,
+            control_port=0,
+            pause_after=0.04,
+            loop=True,
+            transition_delay_s=0.0,
+            hold=False,
+        )
+        srv = ReplayServer(cfg)
+        await srv.start()
+        try:
+            ar, aw = await asyncio.open_connection("127.0.0.1", srv.auth_port)
+            cli_eph_priv = 2 + secrets.randbelow(EPH_Q - 2)
+            cli_eph_pub = pow(EPH_G, cli_eph_priv, EPH_P).to_bytes(EPH_LEN, "big")
+            aw.write(encode_key_exchange(cli_eph_pub, b""))
+            await aw.drain()
+            raw_kx = await ar.readexactly(2 + 2 + EPH_LEN + 2 + 2 * keys.sig_half_len)
+            r = WireReader(raw_kx); r.u16()
+            km = client_dh2_key_material(cli_static_priv, keys.server_static_public, cli_eph_priv, r.blob())
+            ac = ConnectionCiphers(km, is_client=True)
+            aw.write(ac.send.process(WireWriter().u16(PROTOS["3.30"].c2s_play).u8(0x40).u32(0).to_bytes()))
+            await aw.drain()
+            rr = WireReader(ac.recv.process(await ar.read(4096)))
+            rr.u16(); h, p, ip = rr.str(), rr.u16(), rr.u32()
+            rr.u16(); rr.str(); t = rr.u32(); k = rr.fixed(64); d = rr.fixed(8)
+            aw.close(); await aw.wait_closed()
+
+            cr, cw = await asyncio.open_connection("127.0.0.1", srv.control_port)
+            ir, iw = await asyncio.open_connection(h, p)
+            try:
+                iw.write(encode_instance_opening(t, compute_opening_digest(d, int(time.time())), address=ip))
+                await iw.drain()
+                self.assertEqual(struct.unpack(">H", await ir.readexactly(2))[0], INST_S2C_ACK)
+                ic = ConnectionCiphers(k, is_client=True)
+
+                first = ic.recv.process(await asyncio.wait_for(ir.read(4096), timeout=2.0))
+                self.assertEqual(first, pkts[0].payload)
+
+                # Wait past pause_after=0.04s -> controller auto-pauses without dropping connection
+                await asyncio.sleep(0.10)
+                cw.write(b"status\n"); await cw.drain()
+                st = json.loads((await asyncio.wait_for(cr.readline(), timeout=2.0)).decode("utf-8"))
+                self.assertTrue(st["status"]["paused"])
+
+                # Seek past EOF while paused must remain paused and NOT emit 0x0027 yet
+                cw.write(b"seek_pkt 999\n"); await cw.drain()
+                _ = await asyncio.wait_for(cr.readline(), timeout=2.0)
+                with self.assertRaises(asyncio.TimeoutError):
+                    await asyncio.wait_for(ir.read(4096), timeout=0.08)
+
+                # Resuming at EOF with single-zone loop=True emits 0x0027 back to zone 0
+                cw.write(b"resume\n"); await cw.drain()
+                _ = await asyncio.wait_for(cr.readline(), timeout=2.0)
+                handoff = ic.recv.process(await asyncio.wait_for(ir.read(4096), timeout=2.0))
+                ci = decode_connect_instance(handoff, PROTOS["3.30"])
+                self.assertEqual(ci.area_hash, 0x95B0)
+            finally:
+                cw.close(); await cw.wait_closed()
+                iw.close(); await iw.wait_closed()
+        finally:
+            await srv.stop()
 
 
 if __name__ == "__main__":

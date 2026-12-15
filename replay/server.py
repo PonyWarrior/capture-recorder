@@ -13,6 +13,8 @@ import asyncio
 import json
 import logging
 import math
+import struct
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -47,34 +49,84 @@ from .wire import (
 
 log = logging.getLogger("capture_replay")
 
-# Fixed-length C2S instance frames observed in 3.29 / 3.30 live & capture streams
-# so coalesced frames before a 0x001B keepalive ping never mask the ping.
-C2S_FIXED_LEN: Dict[int, int] = {
+# Protocol-specific fixed-length C2S instance frames so coalesced frames before
+# a 0x001B keepalive ping never mask the ping.
+C2S_FIXED_LEN_329: Dict[int, int] = {
     INST_C2S_PING: 7,
+    0x001A: 3,   # ExitToLogin
+    0x0024: 12,
+    0x0028: 13,
+    0x0029: 2,
+    0x002A: 18,
+    0x002C: 13,
+    0x002E: 7,
+    0x002F: 17,
+    0x0030: 16,
+    0x0031: 14,
+    0x007D: 10,  # AreaGenerated
+    0x0083: 3,
+    0x008B: 3,   # TakeAllRewards
+    0x00AF: 3,   # ChooseInstance
+    0x00E6: 6,
+    0x00E7: 5,
+    0x00E8: 11,
+    0x00E9: 7,
+    0x013C: 2,
+    0x013E: 2,
+    0x0153: 2,   # ExitToCharacterSelect
+    0x015A: 2,
+    0x0187: 3,
+    0x019B: 2,
+    0x01EF: 2,
+    0x01FC: 6,
+    0x02CE: 2,
+    0x02D5: 2,
+}
+
+C2S_FIXED_LEN_330: Dict[int, int] = {
+    INST_C2S_PING: 7,
+    0x0016: 5,
     0x0028: 13,
     0x002A: 18,
-    0x007D: 10,  # 3.29 AreaGenerated
-    0x0083: 10,  # 3.30 AreaGenerated
+    0x002F: 17,
+    0x0030: 16,
+    0x0044: 3,
+    0x0083: 10,  # AreaGenerated
+    0x0088: 3,
     0x008B: 2,
     0x0090: 11,
     0x009F: 4,
+    0x00B7: 7,
     0x00B8: 16,
     0x00B9: 12,
     0x00CD: 5,
+    0x00D3: 31,
+    0x00D5: 14,
+    0x00D7: 7,
     0x00E6: 20,
     0x00E7: 14,
     0x00E8: 9,
     0x00E9: 12,
     0x0131: 2,
     0x013C: 7,
+    0x015B: 2,
     0x0162: 2,
     0x019B: 15,
     0x019C: 11,
     0x019F: 10,
     0x01A2: 2,
     0x01FC: 2,
-    0x02CD: 2,   # LeaveAreaAck
-    0x02DD: 878, # Client heartbeat / settings frame
+}
+
+C2S_FIXED_LEN_BY_PROTO: Dict[str, Dict[int, int]] = {
+    "3.29": C2S_FIXED_LEN_329,
+    "3.30": C2S_FIXED_LEN_330,
+}
+
+# Variable-length LeaveAreaAck / hardware-report frames: [u16 op][u16 BE payload_len][payload]
+_C2S_LEN_PREFIXED_OP_BY_PROTO: Dict[str, int] = {
+    "3.29": 0x02CD,
+    "3.30": 0x02DD,
 }
 
 
@@ -157,6 +209,36 @@ class ReplayController:
         if self.stop_requested:
             self._stop_wake.set()
 
+    def run_on_loop(self, fn: Callable[[], dict]) -> dict:
+        """Execute fn on the bound asyncio event loop thread when called cross-thread."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return fn()
+        try:
+            running = asyncio.get_running_loop()
+        except RuntimeError:
+            running = None
+        if running is loop:
+            return fn()
+
+        done = threading.Event()
+        box: dict = {}
+
+        def _invoke() -> None:
+            try:
+                box["res"] = fn()
+            except Exception as exc:
+                box["exc"] = exc
+            finally:
+                done.set()
+
+        loop.call_soon_threadsafe(_invoke)
+        if not done.wait(timeout=5.0):
+            raise TimeoutError("Timed out dispatching control command to event loop")
+        if "exc" in box:
+            raise box["exc"]
+        return box["res"]
+
     def _set_event(self, ev: Optional[asyncio.Event]) -> None:
         if ev is None:
             return
@@ -180,17 +262,26 @@ class ReplayController:
                 self._stop_wake.set()
         await self._stop_wake.wait()
 
-    async def wait_change(self, timeout: Optional[float] = None) -> None:
+    def prepare_wait(self) -> None:
+        """Clear wake event BEFORE inspecting controller state to avoid missed wakeups."""
         if self._wake is None:
             self._wake = asyncio.Event()
         self._wake.clear()
+
+    async def wait_prepared(self, timeout: Optional[float] = None) -> None:
+        if self._wake is None:
+            self._wake = asyncio.Event()
         if timeout is None:
             await self._wake.wait()
         else:
             try:
-                await asyncio.wait_for(self._wake.wait(), timeout=timeout)
+                await asyncio.wait_for(self._wake.wait(), timeout=max(0.0, timeout))
             except asyncio.TimeoutError:
                 pass
+
+    async def wait_change(self, timeout: Optional[float] = None) -> None:
+        self.prepare_wait()
+        await self.wait_prepared(timeout=timeout)
 
     def pause(self) -> None:
         self.paused = True
@@ -295,11 +386,13 @@ class ReplayServer:
             drop_seqs=config.drop_seqs,
         )
         self._hnc_mask: Optional[bytes] = config.hnc_mask
-        # ticket -> (key64, data8, zone_plan_idx)
-        self._tickets: Dict[int, Tuple[bytes, bytes, int]] = {}
+        # ticket -> (key64, data8, zone_plan_idx, LoginProto)
+        self._tickets: Dict[int, Tuple[bytes, bytes, int, LoginProto]] = {}
         self._auth_server: Optional[asyncio.AbstractServer] = None
         self._inst_server: Optional[asyncio.AbstractServer] = None
         self._ctrl_server: Optional[asyncio.AbstractServer] = None
+        self._active_writers: Set[asyncio.StreamWriter] = set()
+        self._client_tasks: Set[asyncio.Task] = set()
         self.auth_port: int = config.auth_port
         self.instance_port: int = config.instance_port
         self.control_port: Optional[int] = config.control_port
@@ -312,6 +405,28 @@ class ReplayServer:
             "zone_transitions_sent": 0,
         }
 
+    def _issue_ticket(self, zone_plan_idx: int, proto: LoginProto) -> Tuple[int, bytes, bytes]:
+        while len(self._tickets) >= 256:
+            oldest = next(iter(self._tickets))
+            self._tickets.pop(oldest, None)
+        ticket = self.keyring.new_ticket()
+        key64 = self.keyring.key(ticket)
+        data8 = self.keyring.data8(ticket)
+        self._tickets[ticket] = (key64, data8, zone_plan_idx, proto)
+        return ticket, key64, data8
+
+    def _register_client(self, writer: asyncio.StreamWriter) -> Optional[asyncio.Task]:
+        self._active_writers.add(writer)
+        task = asyncio.current_task()
+        if task is not None:
+            self._client_tasks.add(task)
+        return task
+
+    def _unregister_client(self, writer: asyncio.StreamWriter, task: Optional[asyncio.Task]) -> None:
+        self._active_writers.discard(writer)
+        if task is not None:
+            self._client_tasks.discard(task)
+
     def _emit(self, name: str, info: dict) -> None:
         cb = self.config.on_event
         if cb is None:
@@ -323,27 +438,31 @@ class ReplayServer:
 
     async def start(self) -> None:
         self.controller.bind_loop(asyncio.get_running_loop())
-        self._inst_server = await asyncio.start_server(
-            self._handle_instance,
-            self.config.instance_host,
-            self.config.instance_port,
-        )
-        self.instance_port = self._inst_server.sockets[0].getsockname()[1]
-
-        self._auth_server = await asyncio.start_server(
-            self._handle_auth,
-            self.config.auth_host,
-            self.config.auth_port,
-        )
-        self.auth_port = self._auth_server.sockets[0].getsockname()[1]
-
-        if self.config.control_port is not None:
-            self._ctrl_server = await asyncio.start_server(
-                self._handle_control,
-                self.config.control_host,
-                self.config.control_port,
+        try:
+            self._inst_server = await asyncio.start_server(
+                self._handle_instance,
+                self.config.instance_host,
+                self.config.instance_port,
             )
-            self.control_port = self._ctrl_server.sockets[0].getsockname()[1]
+            self.instance_port = self._inst_server.sockets[0].getsockname()[1]
+
+            self._auth_server = await asyncio.start_server(
+                self._handle_auth,
+                self.config.auth_host,
+                self.config.auth_port,
+            )
+            self.auth_port = self._auth_server.sockets[0].getsockname()[1]
+
+            if self.config.control_port is not None:
+                self._ctrl_server = await asyncio.start_server(
+                    self._handle_control,
+                    self.config.control_host,
+                    self.config.control_port,
+                )
+                self.control_port = self._ctrl_server.sockets[0].getsockname()[1]
+        except Exception:
+            await self.stop()
+            raise
 
         total_pkts = sum(len(z.packets) for z in self.zones)
         log.info(
@@ -361,13 +480,31 @@ class ReplayServer:
 
     async def stop(self) -> None:
         self.controller.request_stop()
-        for srv in (self._auth_server, self._inst_server, self._ctrl_server):
-            if srv is not None:
-                srv.close()
-                await srv.wait_closed()
+        cur_task = asyncio.current_task()
+        for writer in list(self._active_writers):
+            try:
+                writer.close()
+            except Exception:
+                pass
+        tasks_to_cancel = [t for t in list(self._client_tasks) if t is not cur_task and not t.done()]
+        for task in tasks_to_cancel:
+            task.cancel()
+        servers = [srv for srv in (self._auth_server, self._inst_server, self._ctrl_server) if srv is not None]
         self._auth_server = None
         self._inst_server = None
         self._ctrl_server = None
+        for srv in servers:
+            srv.close()
+            close_clients = getattr(srv, "close_clients", None)
+            if callable(close_clients):
+                close_clients()
+        for srv in servers:
+            try:
+                await asyncio.wait_for(srv.wait_closed(), timeout=2.0)
+            except Exception:
+                pass
+        if tasks_to_cancel:
+            await asyncio.gather(*tasks_to_cancel, return_exceptions=True)
 
     async def serve_forever(self) -> None:
         await self.start()
@@ -380,6 +517,9 @@ class ReplayServer:
 
     def apply_control_command(self, raw: str) -> dict:
         """Apply one JSON or text control command and return a response dict."""
+        return self.controller.run_on_loop(lambda: self._apply_control_command_sync(raw))
+
+    def _apply_control_command_sync(self, raw: str) -> dict:
         text = raw.strip()
         if not text:
             return {"ok": False, "error": "empty command"}
@@ -462,19 +602,28 @@ class ReplayServer:
     async def _handle_control(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        task = self._register_client(writer)
         try:
             while True:
-                line = await reader.readline()
+                try:
+                    line = await reader.readline()
+                except ValueError as exc:
+                    resp = {"ok": False, "error": str(exc)}
+                    writer.write((json.dumps(resp) + "\n").encode("utf-8"))
+                    await writer.drain()
+                    return
                 if not line:
                     return
-                resp = self.apply_control_command(line.decode("utf-8", errors="replace"))
+                text = line.decode("utf-8", errors="replace")
+                resp = self._apply_control_command_sync(text)
                 writer.write((json.dumps(resp) + "\n").encode("utf-8"))
                 await writer.drain()
                 if resp.get("status", {}).get("stop_requested"):
                     return
-        except (ConnectionError, asyncio.IncompleteReadError):
+        except (ConnectionError, asyncio.IncompleteReadError, asyncio.CancelledError):
             pass
         finally:
+            self._unregister_client(writer, task)
             writer.close()
             try:
                 await writer.wait_closed()
@@ -488,6 +637,7 @@ class ReplayServer:
     async def _handle_auth(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        task = self._register_client(writer)
         peer = writer.get_extra_info("peername")
         self.stats["auth_connections"] += 1
         log.info("[auth] connection from %s", peer)
@@ -560,10 +710,7 @@ class ReplayServer:
                         )
                     elif msg.kind == "play":
                         zone0 = self.zones[0]
-                        ticket = self.keyring.new_ticket()
-                        key64 = self.keyring.key(ticket)
-                        data8 = self.keyring.data8(ticket)
-                        self._tickets[ticket] = (key64, data8, 0)
+                        ticket, key64, data8 = self._issue_ticket(0, proto)
                         log.info(
                             "[auth] play idx=%d -> InstanceInfo %s:%d zone=0 area=0x%04x ticket=0x%08x",
                             msg.char_index,
@@ -593,11 +740,12 @@ class ReplayServer:
                 if not chunk:
                     return
                 dec_buf.extend(ciphers.recv.process(chunk))
-        except (ConnectionError, asyncio.IncompleteReadError):
+        except (ConnectionError, asyncio.IncompleteReadError, asyncio.CancelledError):
             pass
         except Exception as exc:
             log.warning("[auth] error from %s: %s", peer, exc)
         finally:
+            self._unregister_client(writer, task)
             writer.close()
             try:
                 await writer.wait_closed()
@@ -611,17 +759,21 @@ class ReplayServer:
     async def _handle_instance(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
+        task = self._register_client(writer)
         peer = writer.get_extra_info("peername")
         self.stats["instance_connections"] += 1
         log.info("[inst] connection from %s", peer)
+        stop_event = asyncio.Event()
+        c2s_task: Optional[asyncio.Task[None]] = None
+        s2c_task: Optional[asyncio.Task[None]] = None
         try:
             opening_bytes = await reader.readexactly(INST_OPENING_LEN)
             opening = parse_instance_opening(opening_bytes)
-            creds = self._tickets.get(opening.ticket)
+            creds = self._tickets.pop(opening.ticket, None)
             if creds is None:
                 log.warning("[inst] unknown ticket 0x%08x", opening.ticket)
                 return
-            key64, data8, zone_plan_idx = creds
+            key64, data8, zone_plan_idx, conn_proto = creds
             if self.config.verify_digest and not verify_opening_digest(opening.digest, data8):
                 log.warning("[inst] opening digest verification failed for ticket 0x%08x", opening.ticket)
                 return
@@ -632,7 +784,6 @@ class ReplayServer:
             ciphers = ConnectionCiphers(key64, is_client=False)
             hnc = HncSender(key64, self._hnc_mask) if self._hnc_mask is not None else None
             send_lock = asyncio.Lock()
-            stop_event = asyncio.Event()
 
             async def send_encrypted(raw: bytes) -> None:
                 async with send_lock:
@@ -652,10 +803,10 @@ class ReplayServer:
             )
 
             c2s_task = asyncio.create_task(
-                self._pump_c2s(reader, ciphers, hnc, send_encrypted, stop_event)
+                self._pump_c2s(reader, ciphers, hnc, send_encrypted, stop_event, conn_proto.name)
             )
             s2c_task = asyncio.create_task(
-                self._replay_s2c(zone_plan_idx, send_encrypted, stop_event)
+                self._replay_s2c(zone_plan_idx, send_encrypted, stop_event, conn_proto)
             )
             done, pending = await asyncio.wait(
                 {c2s_task, s2c_task},
@@ -668,11 +819,18 @@ class ReplayServer:
                 for t in pending:
                     t.cancel()
                 await asyncio.gather(*pending, return_exceptions=True)
-        except (ConnectionError, asyncio.IncompleteReadError):
+        except (ConnectionError, asyncio.IncompleteReadError, asyncio.CancelledError):
             pass
         except Exception as exc:
             log.warning("[inst] error from %s: %s", peer, exc)
         finally:
+            stop_event.set()
+            child_pending = [t for t in (c2s_task, s2c_task) if t is not None and not t.done()]
+            for t in child_pending:
+                t.cancel()
+            if child_pending:
+                await asyncio.gather(*child_pending, return_exceptions=True)
+            self._unregister_client(writer, task)
             writer.close()
             try:
                 await writer.wait_closed()
@@ -686,12 +844,15 @@ class ReplayServer:
         hnc: Optional[HncSender],
         send_encrypted,
         stop_event: asyncio.Event,
+        proto_name: str = "3.30",
     ) -> None:
         dump_fp = None
         t0 = time.monotonic()
         if self.config.dump_c2s is not None:
             self.config.dump_c2s.parent.mkdir(parents=True, exist_ok=True)
             dump_fp = self.config.dump_c2s.open("a", encoding="utf-8")
+        fixed_lens = C2S_FIXED_LEN_BY_PROTO.get(proto_name, C2S_FIXED_LEN_330)
+        len_prefixed_op = _C2S_LEN_PREFIXED_OP_BY_PROTO.get(proto_name, 0x02DD)
         dec_buf = bytearray()
         try:
             while not stop_event.is_set():
@@ -716,14 +877,19 @@ class ReplayServer:
                 dec_buf.extend(plain)
                 while len(dec_buf) >= 2:
                     op = (dec_buf[0] << 8) | dec_buf[1]
-                    frame_len = C2S_FIXED_LEN.get(op)
+                    if op == len_prefixed_op:
+                        if len(dec_buf) < 4:
+                            break
+                        frame_len = 4 + struct.unpack_from(">H", dec_buf, 2)[0]
+                    else:
+                        frame_len = fixed_lens.get(op)
                     if frame_len is None:
                         # Variable-length / unknown action frame: drop remainder of this TCP flush
                         # so subsequent C2S keepalive pings in new chunks never desync.
                         dec_buf.clear()
                         break
                     if len(dec_buf) < frame_len:
-                        # Wait for the rest of a split known fixed-length frame
+                        # Wait for the rest of a split known frame
                         break
                     if op == INST_C2S_PING:
                         self.stats["c2s_pings_answered"] += 1
@@ -741,7 +907,9 @@ class ReplayServer:
         zone_plan_idx: int,
         send_encrypted,
         stop_event: asyncio.Event,
+        proto: Optional[LoginProto] = None,
     ) -> None:
+        conn_proto = proto if proto is not None else self.proto
         plan = self.zones[zone_plan_idx]
         packets = plan.packets
         ctrl = self.controller
@@ -750,11 +918,12 @@ class ReplayServer:
         ctrl.next_zone_requested = False
         pause_after = self.config.pause_after
         zone_max_ms = int(self.config.zone_max_s * 1000) if self.config.zone_max_s is not None else None
+        zone_wall_start = time.monotonic()
 
         while not stop_event.is_set() and not ctrl.stop_requested:
             virt_ms = 0.0
             i = 0
-            while i < len(packets) and not stop_event.is_set() and not ctrl.stop_requested:
+            while not stop_event.is_set() and not ctrl.stop_requested:
                 if ctrl.next_zone_requested:
                     break
                 if ctrl.seek_request is not None:
@@ -762,13 +931,31 @@ class ReplayServer:
                     ctrl.seek_request = None
                     if kind == "idx":
                         i = max(0, min(len(packets), val))
-                        virt_ms = float(packets[i].offset_ms) if i < len(packets) else virt_ms
+                        virt_ms = float(packets[i].offset_ms) if i < len(packets) else (
+                            float(packets[-1].offset_ms) if packets else virt_ms
+                        )
                     else:
                         i = 0
                         while i < len(packets) and packets[i].offset_ms < val:
                             i += 1
                         virt_ms = float(val)
                     continue
+
+                if i >= len(packets):
+                    if ctrl.paused:
+                        ctrl.current_pkt_idx = i
+                        ctrl.prepare_wait()
+                        if (
+                            ctrl.seek_request is not None
+                            or not ctrl.paused
+                            or ctrl.next_zone_requested
+                            or ctrl.stop_requested
+                            or stop_event.is_set()
+                        ):
+                            continue
+                        await ctrl.wait_prepared()
+                        continue
+                    break
 
                 pkt = packets[i]
                 ctrl.current_pkt_idx = i
@@ -777,13 +964,16 @@ class ReplayServer:
                 if zone_max_ms is not None and pkt.offset_ms > zone_max_ms:
                     log.info("[inst] zone %d reached zone_max_s=%.2fs", plan.index, self.config.zone_max_s)
                     break
-                if pause_after is not None and (pkt.offset_ms / 1000.0) / ctrl.speed > pause_after:
-                    log.info("[inst] paused after %.2fs", pause_after)
-                    return
 
                 # Wait until virtual clock reaches pkt.offset_ms (or a step is granted)
                 proceed = False
                 while not stop_event.is_set() and not ctrl.stop_requested and not ctrl.next_zone_requested:
+                    if pause_after is not None and (time.monotonic() - zone_wall_start) >= pause_after:
+                        log.info("[inst] auto-paused after %.2fs", pause_after)
+                        ctrl.paused = True
+                        pause_after = None
+
+                    ctrl.prepare_wait()
                     if ctrl.seek_request is not None:
                         break
                     if ctrl.paused:
@@ -792,18 +982,22 @@ class ReplayServer:
                             virt_ms = float(pkt.offset_ms)
                             proceed = True
                             break
-                        await ctrl.wait_change()
+                        await ctrl.wait_prepared()
                         continue
                     delta_ms = pkt.offset_ms - virt_ms
                     if delta_ms <= 0:
                         virt_ms = float(pkt.offset_ms)
                         proceed = True
                         break
-                    wait_s = (delta_ms / 1000.0) / ctrl.speed
+                    speed_before = ctrl.speed
+                    wait_s = (delta_ms / 1000.0) / speed_before
+                    if pause_after is not None:
+                        rem_pause = max(0.0, pause_after - (time.monotonic() - zone_wall_start))
+                        wait_s = min(wait_s, rem_pause)
                     t_wait = time.monotonic()
-                    await ctrl.wait_change(timeout=wait_s)
+                    await ctrl.wait_prepared(timeout=wait_s)
                     elapsed_s = time.monotonic() - t_wait
-                    virt_ms = min(float(pkt.offset_ms), virt_ms + elapsed_s * 1000.0 * ctrl.speed)
+                    virt_ms = min(float(pkt.offset_ms), virt_ms + elapsed_s * 1000.0 * speed_before)
 
                 if ctrl.seek_request is not None:
                     continue
@@ -822,16 +1016,28 @@ class ReplayServer:
                 return
 
             has_next_zone = (zone_plan_idx + 1) < len(self.zones)
-            if has_next_zone or (self.config.loop and len(self.zones) > 1):
+            if has_next_zone or (self.config.loop and packets):
                 next_plan_idx = (zone_plan_idx + 1) % len(self.zones)
                 if not ctrl.next_zone_requested and self.config.transition_delay_s > 0:
-                    await asyncio.sleep(self.config.transition_delay_s / ctrl.speed)
+                    rem_ms = self.config.transition_delay_s * 1000.0
+                    while (
+                        rem_ms > 0
+                        and not stop_event.is_set()
+                        and not ctrl.stop_requested
+                        and not ctrl.next_zone_requested
+                    ):
+                        ctrl.prepare_wait()
+                        if ctrl.stop_requested or ctrl.next_zone_requested or stop_event.is_set():
+                            break
+                        speed_before = ctrl.speed
+                        t_wait = time.monotonic()
+                        await ctrl.wait_prepared(timeout=(rem_ms / 1000.0) / speed_before)
+                        rem_ms -= (time.monotonic() - t_wait) * 1000.0 * speed_before
+                if stop_event.is_set() or ctrl.stop_requested:
+                    return
                 ctrl.next_zone_requested = False
                 next_plan = self.zones[next_plan_idx]
-                ticket = self.keyring.new_ticket()
-                key64 = self.keyring.key(ticket)
-                data8 = self.keyring.data8(ticket)
-                self._tickets[ticket] = (key64, data8, next_plan_idx)
+                ticket, key64, data8 = self._issue_ticket(next_plan_idx, conn_proto)
                 log.info(
                     "[inst] zone %d complete -> S2C 0x0027 ConnectInstance to zone %d (area=0x%04x ticket=0x%08x)",
                     plan.index,
@@ -841,7 +1047,7 @@ class ReplayServer:
                 )
                 await send_encrypted(
                     encode_connect_instance(
-                        self.proto,
+                        conn_proto,
                         host=self.config.instance_host,
                         port=self.instance_port,
                         area_hash=next_plan.area_hash,
@@ -863,7 +1069,6 @@ class ReplayServer:
                 )
                 return
 
-            if not self.config.loop or not packets:
-                log.info("[inst] zone %d replay complete (%d packets)", plan.index, len(packets))
-                self._emit("replay_complete", {"zone_index": plan.index, "packets_sent": self.stats["s2c_packets_sent"]})
-                return
+            log.info("[inst] zone %d replay complete (%d packets)", plan.index, len(packets))
+            self._emit("replay_complete", {"zone_index": plan.index, "packets_sent": self.stats["s2c_packets_sent"]})
+            return

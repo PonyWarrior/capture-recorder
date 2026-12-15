@@ -26,7 +26,7 @@ Offline single-client playback server and client binary patcher for Path of Exil
 | Version | Executable | Size (bytes) | Link / Protocol | `CodePatch` Set |
 |---|---|---|---|---|
 | `3.30.0e` | `PathOfExileSteam.exe` | `79,950,680` | `3.30` | `detect_platform_standalone`, `skip_steam_restart_and_init`, `skip_standalone_patcher` |
-| `3.29.3d` | `PathOfExileSteam.exe` / `Game.exe` | `79,394,136` | `3.29` | `skip_standalone_patcher`, `bypass_bundle_index_check` |
+| `3.29.3d` | `PathOfExileSteam.exe` / `Game.exe` | `79,394,136` | `3.29` | `detect_platform_standalone`, `skip_steam_restart_and_init`, `skip_standalone_patcher` (+ `skip_content_ggpk`, `bypass_bundle_index_check` on loose-file `Bundles2/` layouts) |
 
 Profiles live in `replay/patch_client.py` as `ClientPatchProfile` dataclasses (`PROFILE_330E`, `PROFILE_329D`, registered in `PROFILES`).
 
@@ -38,7 +38,7 @@ Each `ClientPatchProfile` defines exact file offsets verified against the retail
 3. `server_static_public_offset` (`384` bytes): Server's static 3072-bit DH public key (`serverStaticPublic`).
 4. `opening_digest_prefix_offset` (`8` bytes): Prefix (`8d7509a3fea51781`, `OPENING_DIGEST_KEY_PREFIX` in `replay/crypto.py`) used in the `SipHash-2-4` instance opening digest (`C2S 0x000E`).
 5. `hnc_mask_offset` (`64` bytes): The 64-byte HNC mask embedded in the client binary (verified against `HNC_MASK_SHA256`).
-6. `code_patches`: Tuple of `CodePatch(name, offset, expected, replacement)` entries (e.g., skipping Steam API init/restart and standalone patcher on `PathOfExileSteam.exe`). Every `expected` byte slice is checked fail-closed before patching.
+6. `code_patches` / `loose_file_code_patches`: Tuples of `CodePatch(name, offset, expected, replacement)` entries (e.g., forcing standalone mode and skipping Steam API init/restart and standalone patcher on `PathOfExileSteam.exe`, plus loose-file `Bundles2/` overrides when `Content.ggpk` is absent). Every `expected` byte slice is checked fail-closed before patching.
 
 To add a new build:
 1. Locate those offsets in the clean binary and verify the 64-byte HNC mask matches `HNC_MASK_SHA256` (`extract_hnc_mask_from_exe_bytes`).
@@ -84,7 +84,7 @@ python -m replay patch --source "C:\Games\PoE-3.30.0e-Clean" --dest "C:\Games\Po
 ```
 
 What `patch` does:
-- Copies `--source` to `--dest` while directory-junctioning (on Windows) or symlinking read-only asset subdirectories, skipping local runtime/mod directories (`.depotdownloader/`, `logs/`, `mods/`, `ShaderCache*`, `CachedHLSLShaders/`) and replacing only the target executable and `gateway_list.txt` (while omitting `PathOfExile_x64Steam.exe` and `alt_exe_names`).
+- Copies `--source` to `--dest` while directory-junctioning (on Windows) or symlinking read-only asset subdirectories, skipping local runtime/mod directories (`.depotdownloader/`, `logs/`, `mods/`, `ShaderCache*`, `CachedHLSLShaders/`) and replacing only the target executable and `gateway_list.txt` (while omitting retail `PathOfExile.exe`, `PathOfExile_x64.exe`, `PathOfExile_x64Steam.exe`, and `alt_exe_names`).
 - Patches only the exact verified key/code offsets in the copied executable.
 - Rewrites `gateway_list.txt` (UTF-16LE with BOM) inside `--dest` to point at `--auth-host:--auth-port` (default `127.0.0.1:20481`).
 
@@ -104,7 +104,7 @@ python -m replay serve logs/capture-20261209-215736.jsonl --zone 0 --client-exe 
 
 ### 4. Launch the patched client copy
 
-Launch the executable from `--dest` (for example with `--nopatch --waitforpreload` if desired). At the login screen, enter any email/password or click Login—the local Auth server accepts any login, returns the character hint from the capture (or `ReplayHero`), and sends you straight into the selected zone(s).
+Launch the patched executable from `--dest` directly (the binary patch already forces standalone mode and skips the standalone patcher; no `--nopatch` flag is needed). At the login screen, enter any email/password or click Login—the local Auth server accepts any login, returns the character hint from the capture (or `ReplayHero`), and sends you straight into the selected zone(s).
 
 ---
 
@@ -119,7 +119,7 @@ Launch the executable from `--dest` (for example with `--nopatch --waitforpreloa
   - All zones in capture: `--zones all`
 - `--zone-max-s SECONDS`: Cap each zone's virtual duration before triggering the `S2C 0x0027` handoff to the next zone.
 - `--start SECONDS` / `--end SECONDS`: Slice a time window relative to zone start (applies when replaying a single zone).
-- `--pause-after SECONDS`: Stop sending `S2C` packets after `SECONDS` of wall-clock replay time (keeps the connection open).
+- `--pause-after SECONDS`: Pause `S2C` playback after `SECONDS` of wall-clock replay time (keeps the connection open).
 - `--speed MULTIPLIER`: Playback speed multiplier (default `1.0`, e.g. `2.0` for 2× or `0.25` for slow motion).
 - `--start-paused`: Start the instance stream paused at packet `0` (for stepping/seeking via `--interactive` or `--control-port`).
 - `--loop`: Loop the single zone or multi-zone sequence continuously.
@@ -236,11 +236,11 @@ resume
 ## Architecture & Protocol Notes
 
 - **Modules (`replay/`):**
-  - `wire.py`: Big-endian `WireReader` / `WireWriter`, `LoginProto` tables for `3.29` and `3.30`, Auth messages (`0x0002` key exchange, `0x0004` login result, league/char list, `0x0014`/`0x0016` `InstanceInfo`), Instance messages (`0x000E` opening, `0x0011` ack, `0x001B`/`0x001C` ping/pong, `0x0025`/`0x0027` `ConnectInstance`).
+  - `wire.py`: Big-endian `WireReader` / `WireWriter`, `LoginProto` tables for `3.29` and `3.30`, Auth messages (`0x0002` key exchange, `0x0004` login result, league/char list, `0x0014`/`0x0016` `InstanceInfo`), Instance messages (`0x000E` opening, `0x0011` ack, `0x001B`/`0x001C` ping/pong, `0x0027` `ConnectInstance`).
   - `crypto.py`: Pure-Python `Salsa20` (eSTREAM 32-byte key / 8-byte IV), `SipHash-2-4` opening digest verification, `3072`-bit dual DH + `2048/224`-bit DSA `LoginKeys` (`generate_local` & `generate_ephemeral`), `InstanceKeyring`, and `HncSender` (XORs `instance_key ^ hnc_mask`, applies `_HNC_SWAPS`, initializes `Salsa20` via `ConnectionCiphers(..., is_client=False).send`, encrypts 4 zero bytes per idle tick, and rotates left by 9 bits for `0x001C` pong side-channel).
   - `loader.py`: Reads `.jsonl` / `.capq` / `.capq.gz` (and `-partN` continuations), indexes connections and `S2C 0x001D` (`AreaInstance`) zones, includes any immediately preceding `S2C 0x0020` (`MonsterTypes`) packets at `offset_ms=0`, keeps length-preserved string-scrubbed packets, and strips truncated `kept` records, `0x001C` pongs, `0x0026` disconnects, and captured `0x0027` handoffs by default.
   - `patch_client.py`: Fail-closed profile matching, `clientStaticPublic` extraction, `0x346` ASN.1 DER `SubjectPublicKeyInfo` encoding, HNC mask extraction (`HNC_MASK_SHA256`), `gateway_list.txt` generation, and scratch client preparation/verification.
-  - `server.py`: Asyncio Auth + Instance + Control TCP server, `ReplayController`, `C2S_FIXED_LEN` coalesced-frame parser (ensuring `C2S 0x001B` pings following `0x02DD` / `0x0083` / `0x009F` etc. in the same TCP flush are never missed), and multi-zone `S2C 0x0027` rewriting.
+  - `server.py`: Asyncio Auth + Instance + Control TCP server, `ReplayController`, protocol-scoped `C2S_FIXED_LEN_BY_PROTO` + length-prefixed `0x02CD`/`0x02DD` coalesced-frame parser (ensuring `C2S 0x001B` pings following `0x02DD` / `0x0083` / `0x009F` etc. in the same TCP flush are never missed), and multi-zone `S2C 0x0027` rewriting.
   - `hooks.py`: Windows-guarded `ScreenshotHook` and fail-closed `AudioCaptureHook`.
   - `replay.py` / `__main__.py`: CLI entrypoints.
 
