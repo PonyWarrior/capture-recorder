@@ -1068,6 +1068,118 @@ class PatchAndCliTests(unittest.TestCase):
                 except AudioHookError:
                     pass
 
+    def test_set_app_render_endpoint_handles_rpc_e_changed_mode_and_non_dict_jsonl(self) -> None:
+        import ctypes
+        import inspect
+        import threading
+        from unittest import mock
+        from replay import hooks as replay_hooks
+
+        # Regression check: ctypes.HRESULT auto-raises OSError on negative HRESULTs (e.g. RPC_E_CHANGED_MODE).
+        self.assertNotIn("HRESULT", inspect.getsource(replay_hooks._set_app_render_endpoint))
+
+        if os.name == "nt":
+            import threading
+            import types
+            import uuid
+            from unittest import mock
+
+            class _Guid(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", ctypes.c_ulong),
+                    ("Data2", ctypes.c_ushort),
+                    ("Data3", ctypes.c_ushort),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+                def __init__(self, text: str) -> None:
+                    super().__init__()
+                    u = uuid.UUID(text)
+                    self.Data1 = u.time_low
+                    self.Data2 = u.time_mid
+                    self.Data3 = u.time_hi_version
+                    self.Data4[:] = u.bytes[8:]
+
+            real_windll = ctypes.WinDLL
+            real_combase = real_windll("combase")
+            ole32 = real_windll("ole32")
+            ole32.CoInitialize.argtypes = [ctypes.c_void_p]
+            ole32.CoInitialize.restype = ctypes.c_long
+            ole32.CoUninitialize.argtypes = []
+            ole32.CoUninitialize.restype = None
+            seen_err: list[BaseException] = []
+
+            class CombaseProxy:
+                def __init__(self) -> None:
+                    self.RoInitialize = real_combase.RoInitialize
+                    self.RoUninitialize = real_combase.RoUninitialize
+                    self.WindowsCreateStringReference = real_combase.WindowsCreateStringReference
+
+                    class FakeRoGetActivationFactory:
+                        argtypes: list = []
+                        restype = None
+
+                        def __call__(self, *_args) -> int:
+                            if self.restype is ctypes.HRESULT:
+                                raise OSError("unexpected HRESULT restype")
+                            return -2147467259  # E_FAIL (0x80004005)
+
+                    self.RoGetActivationFactory = FakeRoGetActivationFactory()
+
+            proxy = CombaseProxy()
+            fake_comtypes = types.SimpleNamespace(GUID=_Guid)
+
+            def _worker() -> None:
+                ole32.CoInitialize(None)
+                try:
+                    with mock.patch(
+                        "replay.hooks.ctypes.WinDLL",
+                        side_effect=lambda name: proxy if name == "combase" else real_windll(name),
+                    ):
+                        replay_hooks._set_app_render_endpoint(
+                            fake_comtypes, 12345, "{0.0.0.00000000}.{deadbeef}"
+                        )
+                except BaseException as exc:  # noqa: BLE001
+                    seen_err.append(exc)
+                finally:
+                    ole32.CoUninitialize()
+
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            t.join(timeout=5.0)
+            self.assertFalse(t.is_alive())
+            self.assertEqual(len(seen_err), 1)
+            # Must survive real RPC_E_CHANGED_MODE from RoInitialize(1) and raise AudioHookError (not OSError).
+            self.assertIsInstance(seen_err[0], AudioHookError)
+            self.assertIn("0x80004005", str(seen_err[0]))
+
+        # Non-dict JSON lines (e.g., "hexdump", 123, []) must be ignored cleanly by load_capture.
+        with tempfile.TemporaryDirectory() as tmp:
+            area_pkt = (
+                WireWriter()
+                .u16(0x001D)
+                .u32(1)
+                .u16(0x1111)
+                .wstr("1_1_town")
+                .u32(1)
+                .u8(1)
+                .u8(0)
+                .to_bytes()
+            )
+            p = Path(tmp) / "nondict.jsonl"
+            p.write_text(
+                "\n".join([
+                    json.dumps("hexdump"),
+                    json.dumps(123),
+                    json.dumps([]),
+                    json.dumps({"meta": {"client_version": "3.30.0e"}}),
+                    json.dumps({"seq": 1, "t": 100, "dir": "S2C", "conn": 2, "len": len(area_pkt), "hex": area_pkt.hex()}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            cap = load_capture(p)
+            self.assertEqual(len(cap.zones), 1)
+
     def test_char_list_b49_b4a_and_loader_crypto_hardening(self) -> None:
         pkt = encode_char_list(
             PROTOS["3.30"],

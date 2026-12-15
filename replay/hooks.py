@@ -368,7 +368,7 @@ def _set_app_render_endpoint(comtypes, pid: int, endpoint_id: str) -> None:
 
     combase = ctypes.WinDLL("combase")
     combase.RoInitialize.argtypes = [ctypes.c_int]
-    combase.RoInitialize.restype = ctypes.HRESULT
+    combase.RoInitialize.restype = ctypes.c_long
     combase.RoUninitialize.argtypes = []
     combase.RoUninitialize.restype = None
     combase.WindowsCreateStringReference.argtypes = [
@@ -377,13 +377,13 @@ def _set_app_render_endpoint(comtypes, pid: int, endpoint_id: str) -> None:
         ctypes.POINTER(HSTRING_HEADER),
         ctypes.POINTER(ctypes.c_void_p),
     ]
-    combase.WindowsCreateStringReference.restype = ctypes.HRESULT
+    combase.WindowsCreateStringReference.restype = ctypes.c_long
     combase.RoGetActivationFactory.argtypes = [
         ctypes.c_void_p,
         ctypes.POINTER(comtypes.GUID),
         ctypes.POINTER(ctypes.c_void_p),
     ]
-    combase.RoGetActivationFactory.restype = ctypes.HRESULT
+    combase.RoGetActivationFactory.restype = ctypes.c_long
 
     hr_ro = combase.RoInitialize(1)
     # S_OK (0) / S_FALSE (1) require matching RoUninitialize; RPC_E_CHANGED_MODE (0x80010106) means already init.
@@ -422,7 +422,7 @@ def _set_app_render_endpoint(comtypes, pid: int, endpoint_id: str) -> None:
         qi = ctypes.cast(
             ctypes.cast(unk, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0][0],
             ctypes.WINFUNCTYPE(
-                ctypes.HRESULT,
+                ctypes.c_long,
                 ctypes.c_void_p,
                 ctypes.POINTER(comtypes.GUID),
                 ctypes.POINTER(ctypes.c_void_p),
@@ -435,7 +435,7 @@ def _set_app_render_endpoint(comtypes, pid: int, endpoint_id: str) -> None:
         vt = ctypes.cast(fac, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p)))[0]
         set_fn = ctypes.cast(
             vt[25],
-            ctypes.WINFUNCTYPE(ctypes.HRESULT, ctypes.c_void_p, W.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_void_p),
+            ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, W.DWORD, ctypes.c_int, ctypes.c_int, ctypes.c_void_p),
         )
         ep_h, _hdr_ep, _buf_ep = hstr(endpoint_id)
         for role in (0, 2):  # eConsole, eCommunications

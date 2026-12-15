@@ -201,7 +201,7 @@ python -m replay serve logs/capture-20261209-215736.jsonl --zone 0 --client-exe 
 
 Records isolated per-PID client audio to a 48 kHz 16-bit stereo WAV via VB-Audio Virtual Cable without ever altering Windows' system default audio devices:
 - Preflight checks that **exactly one** active `CABLE Input (VB-Audio Virtual Cable)` render endpoint, one active `CABLE Output (VB-Audio Virtual Cable)` capture endpoint, and one Windows WASAPI capture device exist.
-- Binds only the target PoE PID(s) (filtered by `--audio-client-dir` if given) via Windows `AudioPolicyConfig` (`SetPersistedDefaultAudioEndpoint`).
+- Binds only the target PoE PID(s) matched by `--audio-client-dir` (inferred from `--client-exe` when omitted; one of the two is required for fail-closed per-PID routing) via Windows `AudioPolicyConfig` (`SetPersistedDefaultAudioEndpoint`).
 - **Fail-closed guard:** polls every 20 ms; if VB-CABLE disappears or any tracked client PID opens an audio session on any non-VB-CABLE endpoint, it immediately mutes and terminates that PID (`exit code 3`).
 
 ---

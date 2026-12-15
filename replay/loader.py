@@ -168,9 +168,11 @@ def _iter_json_lines(paths: Sequence[Path]) -> Iterator[dict]:
                 if not line:
                     continue
                 try:
-                    yield json.loads(line)
+                    obj = json.loads(line)
                 except json.JSONDecodeError:
                     continue
+                if isinstance(obj, dict):
+                    yield obj
 
 
 def _parse_area_instance(payload: bytes) -> Tuple[int, int, int, int]:
