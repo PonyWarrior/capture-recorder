@@ -34,7 +34,7 @@ import decoders  # noqa: E402
 
 DEFAULTS = {"logs": os.path.join(HERE, "..", "logs"), "cache": os.path.join(HERE, "cache"), "client_db": None, "game_files": None}
 CFG = dict(DEFAULTS)
-CACHE_VERSION = 4   # raise when the cached shapes change (record tuple, names rules): old caches are then rebuilt
+CACHE_VERSION = 5   # raise when the cached shapes or scrubbing rules change: old caches are then rebuilt
 
 
 def read_json(p):

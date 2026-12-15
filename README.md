@@ -133,13 +133,17 @@ client uses them:
 | login S→C 0x0015 / 0x0017 | character list | names (leagues kept); names learned |
 | instance C→S 0x0015 | chat you type | text |
 | instance S→C 0x0017 | chat line | sender, text, guild tag; sender and tag learned |
+| instance S→C 0x00ac (3.29: 0x00a6) | hideout visit owner | owner account tag; learned |
 | instance S→C 0x00ad | friend/guild list entry | account, status, character; learned |
 | instance S→C 0x00cf | friend | account, note; learned |
 | instance S→C 0x0150 | guild | name and member accounts; learned |
+| instance S→C 0x00c5 / 0x00c6 (3.29: 0x00bf / 0x00c0) | inventory delta / snapshot | structural `Base` `0x10` `WStr32` item notes (including nested skin-transfer items) |
+| instance C→S 0x01ae / 0x01af (3.29: 0x01a1 / 0x01a2) | item note / merchant listing price | note text; learned into nested item copies and text siblings |
+| instance C→S 0x01ed..0x01f7, S→C 0x01ee..0x01f8 (3.29: 0x01e0..0x01eb) | private trade market search/fetch/whisper/visit | payload zeroed past the 7-byte request header (or byte 2 if truncated); embedded account tags learned |
 | instance S→C 0x02cb | entity created | a player's name (UTF-16LE); learned |
 | instance C→S 0x02dd | hardware/system report | whole payload zeroed |
-| instance C→S, other ids (not 0x001b) | starts with a text of 2+ characters (e.g. your character name) | that text |
-| everywhere | every learned name as UTF-8, UTF-16LE, UTF-16BE and the client's wide string; any run of 32+ hex digits | `X` |
+| instance C→S, other ids (not 0x001b/0x01a2) | starts with a text of 2+ characters (e.g. your character name) | that text |
+| everywhere | every learned name/note as UTF-8, UTF-16LE, UTF-16BE and the client's wide string; UTF-16LE `WStr32` item price notes (`~b/o`, `~price`, ...); 3-segment JWT/base64url tokens; `Account#dddd` tags; any run of 32+ hex digits | `X` |
 
 A layout that doesn't parse has its payload zeroed (fail-closed). The text files next to a capture get learned names,
 your home folder and Windows user name replaced. `check_capture.py` re-runs the scrubber as a dry run: anything it would

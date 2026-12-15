@@ -68,7 +68,7 @@ def ms_since(t0, iso):
 def area(b):
     """S2C 0x001d (the instance's area): instance id, area hash (WorldAreas.HASH16) and level (0 = the area's own
     level). Layout: id, u32 instance, u16 hash, compact wide string (u16 length), u32 seed, 4 u8, 3 flag bytes, u8 level."""
-    s = scrub_capture.wstr(b, 8) if len(b) >= 10 else None
+    s = scrub_capture.wstr(b, 8, strict=False) if len(b) >= 10 else None
     if s is None:
         return None
     i = s[1] + 11

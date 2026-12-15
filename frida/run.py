@@ -90,6 +90,8 @@ class Records:
     def begin(self, client):
         """The header line, {"client": the verified build (gate())}, first in this part and in every later one."""
         with self.lock:
+            if self.scrubber and self.scrubber.protocol is None:
+                self.scrubber.protocol = scrub_capture.protocol_for_header(client)
             self.header = json.dumps({"client": client}) + "\n"
             self.file.write(self.header)
             self.file.flush()
@@ -182,9 +184,8 @@ class Records:
         if empty:   # nothing recorded (e.g. the attach failed): don't block a rerun with the same name
             os.remove(self.parts.pop())
         if self.scrubber and self.parts:
-            # names learned in part 3 reach part 1; not .markers.txt: record.ps1 may still append to it, and scrubs it
-            # after the game has closed
-            scrub_capture.scrub_files(self.parts, self.scrubber, skip=(".markers.txt",))
+            # Finalize every part and sibling file (including .markers.txt) while live learned names/notes are still in memory.
+            scrub_capture.scrub_files(self.parts, self.scrubber)
 
     def discard(self):   # no attach happened: leave no empty records file to block the rerun
         self.file.close()
