@@ -634,6 +634,175 @@ class Scrub(unittest.TestCase):
             self.assertEqual(bytes.fromhex(live_recs[1]["hex"])[:7], raw_e0[:7])
             self.assertEqual(bytes.fromhex(live_recs[1]["hex"])[7:], bytes(len(raw_e0) - 7))
 
+    def test_review_hardening_regressions(self):
+        # Regressions covering strict vs lenient wstr, 2-char ASCII guild/handle safety, UTF-16BE/LE/ASCII tokens
+        # after ASCII-range opcodes, compact WStr length-byte preservation in account tag scanning, public stash tab
+        # ~b/o compatibility, --head 32 truncated scrubbed timelines, hex-name timeline ordering & discriminator hygiene.
+        import capture_summary
+
+        # 1. wstr(strict=True) fails closed on surrogates & >0x10FFFF; wstr(strict=False) & capture_summary.area() skip them
+        bad_hi = b"\x00\x01\xc0\xff\xff\xff\xff"
+        bad_surr = b"\x00\x01\x80\x00\xd8"
+        self.assertIsNone(scrub_capture.wstr(bad_hi, 0))
+        self.assertIsNone(scrub_capture.wstr(bad_surr, 0))
+        self.assertEqual(scrub_capture.wstr(bad_hi, 0, strict=False), (2, 7, "\ufffd"))
+        area_hi = b"\x00\x1d\x00\x00\x00\x15\x56\x78" + bad_hi + bytes(11) + bytes([77]) + b"\x00\x00"
+        self.assertEqual(capture_summary.area(area_hi), {"instance": "0x00000015", "area_hash": "0x5678", "level": 77})
+
+        # 2. 2-char ASCII guild tags ("FF", "GG", "EU", "NA") & 2-char handle split from "Ed#1234" must NOT corrupt
+        #    binary ticks or .timeline.txt hex, while "Ed#1234" itself and 2-char Unicode ("Иг", "玩家", "éa") still scrub.
+        s = scrub_capture.Scrubber()
+        for short_tag in ("FF", "GG", "EU", "NA", "Ed#1234", "---", '","'):
+            s.learn(short_tag)
+        self.assertNotIn("FF", s.names)
+        self.assertNotIn("Ed", s.names)
+        self.assertNotIn("---", s.names)
+        self.assertNotIn('","', s.names)
+        self.assertIn("Ed#1234", s.names)
+        tick = rec(1, 2, "C2S", b"\x00\x1b\x00\x46\x46\x00\x01")
+        s.scrub(tick)
+        self.assertEqual(tick["hex"], "001b0046460001")
+        self.assertNotIn("scrubbed", tick)
+        self.assertEqual(scrub_capture.scrub_text("00ffffffff00", s.names), "00ffffffff00")
+        self.assertEqual(scrub_capture.scrub_text("00ffffffff00", {"FF"}), "00ffffffff00")   # direct text_hits guard
+        # 2-char Unicode names & Turkish İ case-folding offset preservation
+        for uni_short in ("Иг", "玩家", "éa"):
+            s.learn(uni_short)
+            self.assertIn(uni_short, s.names)
+        self.assertEqual(scrub_capture.scrub_text("İstanbul Иг ok", s.names), "İstanbul XX ok")
+
+        # 3. find_token_spans() after ASCII-range opcodes (UTF-16BE \x00A, UTF-16LE A\x00, ASCII AB + 2B prefix)
+        tok_3x12 = "abcdefghijkl.mnopqrstuvwx.yz0123456789"
+        short_jwt = "eyJhbGciOiJIUzI1NiJ9.e30.c2lnMTIzNDU"
+        for opcode, payload, want_rep in (
+            (b"\x00A", tok_3x12.encode("utf-16-be"), b"\x00X" * len(tok_3x12)),
+            (b"\x00A", short_jwt.encode("utf-16-be"), b"\x00X" * len(short_jwt)),
+            (b"A\x00", tok_3x12.encode("utf-16-le"), b"X\x00" * len(tok_3x12)),
+            (b"AB", b"12" + short_jwt.encode("ascii"), b"12" + b"X" * len(short_jwt)),
+        ):
+            pkt = opcode + payload
+            spans = scrub_capture.find_token_spans(pkt, min_offset=2)
+            self.assertTrue(spans, (opcode, payload[:12]))
+            r = rec(10, 2, "S2C", pkt)
+            scrub_capture.Scrubber().scrub(r)
+            out = bytes.fromhex(r["hex"])
+            self.assertEqual(out[:2], opcode)
+            self.assertEqual(out[2:], want_rep)
+            # check_capture independently flags the unscrubbed packet and accepts the scrubbed packet
+            base_min = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 1, "S2C", b"\x00\x04", kept=True),
+                        rec(2, 1, "S2C", b"\x00\x16", kept=True), rec(3, 2, "C2S", b"\x00\x0f", kept=True),
+                        rec(4, 2, "C2S", b"\x00\x0e", kept=True), rec(5, 2, "C2S", b"\x00\x1b\x00"),
+                        rec(6, 2, "S2C", b"\x00\x11"), rec(7, 2, "S2C", b"\x00\x27", kept=True),
+                        rec(8, 3, "C2S", b"\x00\x0f", kept=True)]
+            pre = check_capture.check(base_min + [rec(10, 2, "S2C", pkt)])
+            self.assertTrue(any(st == "LEAK" and "token pattern" in t for st, t in pre), pre)
+            post = check_capture.check(base_min + [r])
+            self.assertTrue(all(st == "OK" for st, _ in post), post)
+        # Empty / 1-byte input to _utf16_ascii_view never raises
+        self.assertEqual(scrub_capture._utf16_ascii_view(b"", 1, le=True), b"")
+        self.assertEqual(scrub_capture._utf16_ascii_view(b"a", 1, le=True), b"")
+
+        # 4. find_account_tag_spans() preserves compact WStr length low byte in [\w-] (e.g. 0x0030 '0') for both ASCII
+        #    and non-ASCII handles, while still scrubbing genuine "0Host#1234", NUL-padded data, and 256-char 0x0100 WStrs.
+        w48_ascii = b"\x00\x99" + w("Host#1234" + " " * 39)   # len 48 = 0x0030 ('0')
+        spans_a = scrub_capture.find_account_tag_spans(w48_ascii)
+        self.assertEqual([(sp[0], sp[1], sp[3]) for sp in spans_a], [(4, 13, "Host#1234")])
+        r_a = rec(1, 2, "S2C", w48_ascii)
+        s_a = scrub_capture.Scrubber()
+        s_a.scrub(r_a)
+        out_a = bytes.fromhex(r_a["hex"])
+        self.assertEqual(out_a[:4], b"\x00\x99\x00\x30")
+        self.assertEqual(scrub_capture.wstr(out_a, 2)[2], "XXXXXXXXX" + " " * 39)
+        self.assertIn("Host#1234", s_a.names)
+        self.assertNotIn("0Host#1234", s_a.names)
+
+        w48_uni = b"\x00\x99" + w("Игрок#1234" + " " * 38)   # len 48 = 0x0030 ('0')
+        r_u = rec(2, 2, "S2C", w48_uni)
+        s_u = scrub_capture.Scrubber()
+        s_u.scrub(r_u)
+        out_u = bytes.fromhex(r_u["hex"])
+        self.assertEqual(out_u[:4], b"\x00\x99\x00\x30")
+        self.assertEqual(scrub_capture.wstr(out_u, 2)[2], "X" * 10 + " " * 38)
+        self.assertIn("Игрок#1234", s_u.names)
+
+        # Length 128 = 0x0080 before ASCII "Host#1234" must NOT misread 0x80 'H' 'o' as a compact WStr BMP scalar
+        w128_ascii = b"\x00\x99" + w("Host#1234" + " " * 119)
+        r_128 = rec(3, 2, "S2C", w128_ascii)
+        s_128 = scrub_capture.Scrubber()
+        s_128.scrub(r_128)
+        out_128 = bytes.fromhex(r_128["hex"])
+        self.assertEqual(out_128[:4], b"\x00\x99\x00\x80")
+        self.assertEqual(scrub_capture.wstr(out_128, 2)[2], "XXXXXXXXX" + " " * 119)
+        self.assertEqual(s_128.names, {"Host#1234", "Host"})
+
+        # Real "0Host#1234" after NUL (no valid printable 48-char WStr) and 256-char 0x0100 WStr with "AHost#1234"
+        for raw_pkt, want_tag in (
+            (b"\x00\x99\x000Host#1234", "0Host#1234"),
+            (b"\x00\x99\x000Host#1234" + bytes(60), "0Host#1234"),
+            (b"\x00\x99" + w("AHost#1234" + " " * 246), "AHost#1234"),
+        ):
+            spans_r = scrub_capture.find_account_tag_spans(raw_pkt)
+            self.assertEqual([sp[3] for sp in spans_r], [want_tag], want_tag)
+
+        # Global chat prefix "#FakeHost#1234" caught; chained "Foo#1234#5678" does NOT falsely learn "1234"
+        self.assertEqual(scrub_capture.scrub_text("[global] #FakeHost#1234: hi", set()), "[global] #XXXXXXXXXXXXX: hi")
+        self.assertEqual([sp[3] for sp in scrub_capture.find_account_tag_spans(b"\x00\x99#FakeHost#1234")], ["FakeHost#1234"])
+        self.assertEqual([sp[3] for sp in scrub_capture.find_account_tag_spans(b"\x00\x99Foo#1234#5678")], ["Foo#1234"])
+
+        # 5. Public stash tab S2C 0x013e named "~b/o 5 chaos" is kept on purpose without unfixable LEAK
+        base_ok = [rec(0, 1, "C2S", b"\x00\x02", "flush", kept=True), rec(1, 1, "S2C", b"\x00\x04", kept=True),
+                   rec(2, 1, "S2C", b"\x00\x16", kept=True), rec(3, 2, "C2S", b"\x00\x0f", kept=True),
+                   rec(4, 2, "C2S", b"\x00\x0e", kept=True), rec(5, 2, "C2S", b"\x00\x1b\x00"),
+                   rec(6, 2, "S2C", b"\x00\x11"), rec(7, 2, "S2C", b"\x00\x27", kept=True),
+                   rec(8, 3, "C2S", b"\x00\x0f", kept=True)]
+        stash_tab = rec(10, 2, "S2C", b"\x01\x3e\x01\x00\x00\x01\x00\x00\x00\x01\x00\x00\x00\x02" + w("~b/o 5 chaos"))
+        stash_recs = copy.deepcopy(base_ok + [stash_tab])
+        self.assertFalse(any(scrub_capture.Scrubber().scrub_all(stash_recs).values()))
+        self.assertTrue(all(st == "OK" for st, _ in check_capture.check(stash_recs)), check_capture.check(stash_recs))
+
+        # 6. Scrubbed long notes/owners decoded by capture_decode.py (--head 32) produce truncated '…' lines that PASS
+        #    check_capture and stay idempotent under scrub_capture, while unscrubbed truncated lines fail check_capture.
+        long_list = rec(10, 2, "C2S", b"\x01\xaf\x00\x00\x00\x00\x24" + w("~b/o 150 divine orbs please") + b"\x00\x00\x07\x00\x12\x34")
+        long_note = rec(11, 2, "C2S", b"\x01\xae\x00\x00\x00\x01\x00\x00\x00\x02" + w("a very long custom item note for testing"))
+        long_owner = rec(12, 2, "S2C", b"\x00\xac" + w("ИгрокДлинноеИмя#9012"))
+        # 7. Hex-shaped learned name ("Cafe") must NOT break TIMELINE_LINE before Trade Market payload zeroing;
+        #    handle-only learned name ("SoloName") must NOT leave "#9012" behind in .timeline.txt hex columns.
+        char_cafe = rec(13, 1, "S2C", b"\x00\x17\x02" + w("Cafe") + w("Standard") + bytes(14)
+                        + w("SoloName") + w("Standard") + bytes(14) + b"\x00\x18\x00\x00")
+        with tempfile.TemporaryDirectory() as d:
+            cap = Path(d) / "cap.jsonl"
+            all_r = copy.deepcopy(base_ok + [long_list, long_note, long_owner, char_cafe])
+            write_jsonl(cap, all_r)
+            quiet(scrub_capture.scrub_files, [cap])
+            # Decode with real capture_decode.py (--head 32 default -> truncates long_list, long_note, long_owner with '…')
+            run_dec = subprocess.run([sys.executable, str(SCRIPTS / "capture_decode.py"), str(cap)],
+                                     capture_output=True, text=True)
+            self.assertEqual(run_dec.returncode, 0, run_dec.stderr)
+            tl_file = Path(d) / "cap.timeline.txt"
+            tl_text = tl_file.read_text(encoding="utf-8")
+            self.assertIn("…", tl_text)
+            post_dec = check_capture.check_path(cap)
+            self.assertTrue(all(st == "OK" for st, _ in post_dec), post_dec)
+            # Re-running scrub_files after capture_decode is idempotent on truncated scrubbed lines
+            self.assertFalse(any(scrub_capture.scrub_files([cap]).values()))
+            # Inject unscrubbed Trade Market line containing "cafe" hex + SoloName#9012 hex + unscrubbed truncated 0x01af
+            tl_file.write_text(
+                tl_text
+                + "    9.000 #2i S>C 0x01ee     25   0000000003deadbeefcafe\n"
+                + f"    9.100 #2i S>C 0x0099     20   {b'SoloName#9012'.hex()}\n"
+                + f"    9.200 #2i C>S 0x01af     40   {bytes.fromhex(long_list['hex'])[2:34].hex()}…\n",
+                encoding="utf-8",
+            )
+            self.assertTrue(any(st == "LEAK" for st, _ in check_capture.check_path(cap)))
+            s_live = scrub_capture.Scrubber()
+            s_live.learn("Cafe")
+            s_live.learn("SoloName")
+            quiet(scrub_capture.scrub_files, [cap], s_live)
+            cleaned_tl = tl_file.read_text(encoding="utf-8")
+            self.assertNotIn("deadbeef", cleaned_tl)
+            self.assertNotIn(b"#9012".hex(), cleaned_tl)
+            self.assertTrue(all(st == "OK" for st, _ in check_capture.check_path(cap)), check_capture.check_path(cap))
+
 
 class Parts(unittest.TestCase):
     """run.py --rotate-file: one session in several part files (<base>.jsonl, <base>-part2.jsonl, ...)."""
@@ -2014,6 +2183,25 @@ class Proton(unittest.TestCase):
             text = cap.read_text(encoding="utf-8")
             self.assertNotIn(b"HeroAlpha".hex(), text)
             self.assertNotIn("HeroAlpha", cap.with_suffix(".log").read_text(encoding="utf-8"))
+
+            # Writer.begin() mirrors frida/run.py: derives protocol_for_header before any login record
+            cap329 = Path(d) / "proton-329.jsonl"
+            s329 = scrub_capture.Scrubber()
+            w329 = pc.Writer(cap329, s329)
+            w329.begin({"game_version": "3.29.3d", "exe": "PathOfExileSteam.exe"})
+            self.assertEqual(s329.protocol, "3.29")
+            keep_f6 = b"\x01\xf6\x00\x00\x00\x00\xff\xff\x01\x02"
+            tm_e0 = b"\x01\xe0\x00\x00\x00\x00\x01secret"
+            w329.write({"records": [
+                {"seq": 0, "t": 1, "dir": "S2C", "conn": 2, "len": len(keep_f6)},
+                {"seq": 1, "t": 2, "dir": "C2S", "conn": 2, "len": len(tm_e0), "framed": "send"},
+            ]}, keep_f6 + tm_e0)
+            self.assertEqual(w329.close(), 2)
+            recs329 = scrub_capture.read(cap329)
+            self.assertEqual(recs329[0]["hex"], keep_f6.hex())
+            self.assertNotIn("scrubbed", recs329[0])
+            self.assertEqual(bytes.fromhex(recs329[1]["hex"])[:7], tm_e0[:7])
+            self.assertEqual(bytes.fromhex(recs329[1]["hex"])[7:], bytes(len(tm_e0) - 7))
 
     def test_consent_and_version_gate(self):
         pc = self._mod()

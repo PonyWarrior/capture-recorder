@@ -30,7 +30,6 @@ _RAW_PRICE_U16 = re.compile(
     rb"|[eE]\x00[xX]\x00[aA]\x00[cC]\x00[tT]\x00 \x00|[gG]\x00[bB]\x00/\x00[oO]\x00 \x00"
     rb"|[sS]\x00[kK]\x00[iI]\x00[pP]\x00)"
 )
-_RAW_PRICE_ASCII = re.compile(rb"~(?:b/o |price |exact |gb/o |skip)", re.I)
 
 
 def _detect_protocol(recs, kind, protocol=None):
@@ -72,7 +71,7 @@ def _independent_leaks(recs, kind, texts=None, header_path=None, protocol="3.30"
             jwt_n += 1
         if scrub_capture.find_account_tag_spans(b):
             acct_n += 1
-        if _RAW_PRICE_U16.search(b) or _RAW_PRICE_ASCII.search(b):
+        if _RAW_PRICE_U16.search(b[2:]):
             note_n += 1
         # S2C hideout owner: must be empty (len 4, count 0), blanked to X's, or fail-closed zeroed.
         if k == "instance" and r["dir"] == "S2C" and mid == owner_id:
@@ -145,7 +144,7 @@ def _independent_leaks(recs, kind, texts=None, header_path=None, protocol="3.30"
             for ln in scan.splitlines():
                 tm = scrub_capture.TIMELINE_LINE.match(ln)
                 if tm:
-                    _, kind1, arrow, mid_hex, body_hex, ellipsis = tm.groups()
+                    _, kind1, arrow, mid_hex, _, body_hex, ellipsis = tm.groups()
                     if len(body_hex) % 2 == 0:
                         tkind = "login" if kind1 == "l" else "instance"
                         tdir = "S2C" if arrow == "S>C" else "C2S"
@@ -155,13 +154,26 @@ def _independent_leaks(recs, kind, texts=None, header_path=None, protocol="3.30"
                             safe = 7 if len(tb) >= 7 else 2
                             if any(tb[safe:]):
                                 tl_leak = True
-                        elif tkind == "instance" and tdir == "S2C" and tmid == owner_id and len(tb) > 4:
-                            parsed = scrub_capture.wstr(tb, 2)
-                            if any(tb[2:]) and not (parsed is not None and parsed[1] == len(tb) and not parsed[2].strip("X")):
-                                tl_leak = True
+                        elif tkind == "instance" and tdir == "S2C" and tmid == owner_id:
+                            if ellipsis:
+                                if any(tb[2:]) and not scrub_capture.is_blanked_wstr_prefix(tb, 2):
+                                    tl_leak = True
+                            elif len(tb) <= 4:
+                                if any(tb[2:]):
+                                    tl_leak = True
+                            else:
+                                parsed = scrub_capture.wstr(tb, 2)
+                                if any(tb[2:]) and not (parsed is not None and parsed[1] == len(tb) and not parsed[2].strip("X")):
+                                    tl_leak = True
                         elif tkind == "instance" and tdir == "C2S" and tmid in (set_note_id, list_note_id):
-                            fn = scrub_capture.list_with_price if tmid == list_note_id else scrub_capture.set_item_note
-                            if any(tb[2:]):
+                            is_list = tmid == list_note_id
+                            if ellipsis:
+                                ok_prefix = (scrub_capture.is_blanked_wstr_prefix(tb, 7, max_trailer=6)
+                                             and (len(tb) <= 2 or tb[2] in (0, 1))) if is_list else scrub_capture.is_blanked_wstr_prefix(tb, 10)
+                                if any(tb[2:]) and not ok_prefix:
+                                    tl_leak = True
+                            elif any(tb[2:]):
+                                fn = scrub_capture.list_with_price if is_list else scrub_capture.set_item_note
                                 try:
                                     f = fn(tb)
                                     if f and f[0][2].strip("X"):

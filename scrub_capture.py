@@ -44,8 +44,7 @@ HEX_RUN = re.compile(rb"[0-9a-fA-F]{32,}")
 TOKEN_CANDIDATE = re.compile(rb"[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{8,}")
 TOKEN_CANDIDATE_TEXT = re.compile(r"[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{2,}\.[A-Za-z0-9_-]{8,}")
 # Unicode-aware PoE account discriminator tags ("Name#1234", "Игрок#1234"), excluding already-blanked all-X tags.
-ACCT_TAG_TEXT = re.compile(r"(?<![\w#])[\w-]{2,32}#[0-9]{4}(?![0-9])", re.UNICODE)
-ACCT_TAG_ASCII = re.compile(rb"(?<![A-Za-z0-9_#])[A-Za-z0-9_-]{2,32}#[0-9]{4}(?![0-9])")
+ACCT_TAG_TEXT = re.compile(r"(?<!\w)(?<!\w#)[\w-]{2,32}#[0-9]{4}(?![0-9])", re.UNICODE)
 # Fallback for UTF-16LE WStr32 buyout/price notes embedded outside standard inventory packets (e.g. chat-linked items).
 W32_NOTE_HEAD = re.compile(
     rb"~\x00(?:[bB]\x00/\x00[oO]\x00 \x00|[pP]\x00[rR]\x00[iI]\x00[cC]\x00[eE]\x00 \x00"
@@ -59,7 +58,7 @@ ISO_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:
 HEX_COLUMN = re.compile(r"\b[0-9a-fA-F]{8,}\b")
 # Real capture_decode.py timeline line: "<t> #<conn><kind1> <S>C|C>S> 0x<mid> <len> <label>  <body_hex>[…]"
 TIMELINE_LINE = re.compile(
-    r"^(\s*[0-9.]+\s+#\d+([li?])\s+(S>C|C>S)\s+0x([0-9a-fA-F]{4})\s+\d+[^\n]*?  )([0-9a-fA-F]+)(…?)$"
+    r"^(\s*[0-9.]+\s+#\d+([li?])\s+(S>C|C>S)\s+0x([0-9a-fA-F]{4})\s+(\d+)[^\n]*?  )([0-9a-fA-F]+)(…?)$"
 )
 
 
@@ -112,9 +111,10 @@ def protocol_for_header(head):
     return None
 
 
-def wstr(b, o):
+def wstr(b, o, strict=True):
     """(start, end, text) of the compact wide string at o (u16 BE code-point count, then per code point < 0x80 one
-    byte, 0x80 + UTF-16LE scalar unit, 0xC0 + u32 LE Unicode scalar), or None if malformed/out of range."""
+    byte, 0x80 + UTF-16LE scalar unit, 0xC0 + u32 LE Unicode scalar), or None if malformed/out of range.
+    When strict=False, scalars > 0x10FFFF map to U+FFFD so non-privacy framing skips agree with analysis/decoders.py."""
     if o + 2 > len(b):
         return None
     n, p, s = int.from_bytes(b[o:o + 2], "big"), o + 2, []
@@ -129,11 +129,83 @@ def wstr(b, o):
             code = c
         else:
             code = int.from_bytes(b[p + 1:p + w], "little")
-            if not is_valid_scalar(code):
+            if strict and not is_valid_scalar(code):
                 return None
-        s.append(chr(code))
+        s.append(chr(code) if code <= 0x10FFFF else "\ufffd")
         p += w
     return o + 2, p, "".join(s)
+
+
+def is_blanked_wstr_prefix(b, o, max_trailer=0):
+    """True when b[o:] holds a validly blanked (or not-yet-started) compact WStr prefix from a truncated
+    capture_decode.py timeline line ('…')."""
+    if o + 2 > len(b):
+        return True
+    n = int.from_bytes(b[o:o + 2], "big")
+    p, seen = o + 2, 0
+    while seen < n and p < len(b):
+        c = b[p]
+        if c == ord("X"):
+            p += 1
+            seen += 1
+        elif c == 0x80:
+            want = b"\x80X\x00"
+            rem = len(b) - p
+            if rem < 3:
+                return b[p:] == want[:rem]
+            if b[p:p + 3] != want:
+                return False
+            p += 3
+            seen += 1
+        elif c == 0xC0:
+            want = b"\xc0X\x00\x00\x00"
+            rem = len(b) - p
+            if rem < 5:
+                return b[p:] == want[:rem]
+            if b[p:p + 5] != want:
+                return False
+            p += 5
+            seen += 1
+        else:
+            return False
+    return seen < n or (len(b) - p <= max_trailer)
+
+
+def _is_blanked_char_list_prefix(b):
+    """True when a truncated ('…') login S>C character list line has every visible character name blanked."""
+    if len(b) <= 3:
+        return True
+    o = 3
+    for _ in range(b[2]):
+        if o + 2 > len(b):
+            return True
+        if not is_blanked_wstr_prefix(b, o, max_trailer=len(b)):
+            return False
+        name = wstr(b, o)
+        if name is None:   # truncated cleanly inside a blanked name
+            return True
+        if name[2].strip("X"):
+            return False
+        o = name[1]
+        if o + 2 > len(b):
+            return True
+        n_lg, p = int.from_bytes(b[o:o + 2], "big"), o + 2
+        for _ in range(n_lg):
+            if p >= len(b):
+                return True
+            c = b[p]
+            w = 1 if c < 0x80 else 3 if c == 0x80 else 5 if c == 0xC0 else 0
+            if not w:
+                return False
+            if p + w > len(b):
+                return True
+            if w > 1 and not is_valid_scalar(int.from_bytes(b[p + 1:p + w], "little")):
+                return False
+            p += w
+        o = p + 14
+        if o >= len(b):
+            return True
+    return True
 
 
 def encode_wstr_body(s):
@@ -199,7 +271,7 @@ def is_structural_token(token_bytes):
 
 def _utf16_ascii_view(b, off, le=True):
     """ASCII bytes at stride 2 starting at `off`, zeroing any unit whose companion UTF-16 high byte is non-zero."""
-    n = (len(b) - off) // 2 if le else (len(b) - off + 1) // 2
+    n = max(0, (len(b) - off) // 2 if le else (len(b) - off + 1) // 2)
     out = bytearray(n)
     if le:
         for i in range(n):
@@ -215,21 +287,26 @@ def _utf16_ascii_view(b, off, le=True):
 
 
 def find_token_spans(b, min_offset=2):
-    """[(start, end, replacement)] for structural 3-segment JWT/opaque tokens in ASCII/UTF-8, UTF-16LE and UTF-16BE."""
-    if b"." not in b:
+    """[(start, end, replacement)] for structural 3-segment JWT/opaque tokens in ASCII/UTF-8, UTF-16LE and UTF-16BE.
+    Never reads or modifies bytes before `min_offset` (protecting the 2-byte opcode header)."""
+    if min_offset >= len(b) or b.count(b".", min_offset) < 2:
         return []
+    sub = b[min_offset:]
     out = []
-    for m in TOKEN_CANDIDATE.finditer(b):
+    for m in TOKEN_CANDIDATE.finditer(sub):
         trim = _token_trim_offset(m.group())
         if trim is not None:
-            s = max(m.start() + trim, min_offset)
-            if m.end() > s:
-                out.append((s, m.end(), b"X" * (m.end() - s)))
-    if b"\x00" not in b:
+            s = min_offset + m.start() + trim
+            e = min_offset + m.end()
+            if e > s:
+                out.append((s, e, b"X" * (e - s)))
+    if b"\x00" not in sub:
         return out
     for off in (0, 1):
+        if sub[off::2].count(b".") < 2:
+            continue
         for le in (True, False):
-            v = _utf16_ascii_view(b, off, le=le)
+            v = _utf16_ascii_view(sub, off, le=le)
             for m in TOKEN_CANDIDATE.finditer(v):
                 trim = _token_trim_offset(m.group())
                 if trim is None:
@@ -237,20 +314,41 @@ def find_token_spans(b, min_offset=2):
                 ms = m.start() + trim
                 n = m.end() - ms
                 if le:
-                    s = off + 2 * ms
-                    if s >= min_offset:
-                        out.append((s, s + 2 * n, b"X\x00" * n))
+                    s = min_offset + off + 2 * ms
+                    out.append((s, s + 2 * n, b"X\x00" * n))
                 else:
-                    s = off + 2 * ms - 1
+                    s = min_offset + off + 2 * ms - 1
                     if s >= min_offset:
                         out.append((s, s + 2 * n, b"\x00X" * n))
     return out
 
 
+def _is_printable_wstr(b, o, min_end):
+    parsed = wstr(b, o)
+    if parsed is None or parsed[1] < min_end or not parsed[2]:
+        return False
+    return all(ch.isprintable() or ch in "\t\r\n" for ch in parsed[2])
+
+
+def _is_compact_wstr_len_prefix(b, s, e, min_offset, allow_tags=False):
+    """True when b[s - 1:s + 1] is a compact WStr u16 BE length prefix (0x00 + ASCII byte in [\\w-], or 0x00 +
+    0x80/0xC0 when allow_tags=True) right before an account tag (e.g. length 48 = 0x0030 = '0' or length 128 = 0x0080
+    before 'Host#1234'), so we preserve framing instead of overwriting the length low byte."""
+    if s <= min_offset or b[s - 1] != 0:
+        return False
+    if not (b[s] < 0x80 or (allow_tags and b[s] in (0x80, 0xC0))):
+        return False
+    if not _is_printable_wstr(b, s - 1, e):
+        return False
+    if s - 2 >= min_offset and _is_printable_wstr(b, s - 2, e):
+        return False
+    return True
+
+
 def find_account_tag_spans(b, min_offset=2):
     """[(start, end, replacement, decoded_tag)] for Unicode and ASCII Name#dddd tags in UTF-8, UTF-16LE, UTF-16BE
     and compact WStr wire bytes. Never crosses below `min_offset` (protecting the 2-byte opcode header)."""
-    if b"#" not in b:
+    if min_offset >= len(b) or b.find(b"#", min_offset) == -1:
         return []
     out = []
     # 1. UTF-8 / ASCII scan (also covers compact WStr ASCII tags)
@@ -266,27 +364,33 @@ def find_account_tag_spans(b, min_offset=2):
             win_start = max(min_offset, pos - 128)
             prefix = b[win_start:pos].decode("utf-8", errors="replace")
             if prefix:
-                m = re.search(r"(?<![\w#])[\w-]{2,32}$", prefix, re.UNICODE)
+                m = re.search(r"(?<!\w)(?<!\w#)[\w-]{2,32}$", prefix, re.UNICODE)
                 if m and m.group().strip("X"):
                     handle = m.group()
                     hbytes = handle.encode("utf-8")
                     if pos - len(hbytes) >= min_offset and b[pos - len(hbytes):pos] == hbytes:
                         s = pos - len(hbytes)
                         e = pos + 5
-                        tag = handle + "#" + b[pos + 1:pos + 5].decode("ascii")
-                        out.append((s, e, b"X" * (e - s), tag))
+                        if _is_compact_wstr_len_prefix(b, s, e, min_offset):
+                            s += 1
+                            handle = handle[1:]
+                        if len(handle) >= 2 and handle.strip("X"):
+                            tag = handle + "#" + b[pos + 1:pos + 5].decode("ascii")
+                            out.append((s, e, b"X" * (e - s), tag))
         # Check compact WStr non-ASCII prefix ending right before '#' + 4 ASCII digits
         if pos + 5 <= n and b[pos + 1:pos + 5].isdigit() and (pos + 5 == n or not (48 <= b[pos + 5] <= 57)):
-            cur = pos
+            cur, e_tag = pos, pos + 5
             chars = []
             while cur > min_offset and len(chars) < 32:
-                if cur - 3 >= min_offset and b[cur - 3] == 0x80:
+                if (cur - 3 >= min_offset and b[cur - 3] == 0x80
+                        and not _is_compact_wstr_len_prefix(b, cur - 3, e_tag, min_offset, allow_tags=True)):
                     code = int.from_bytes(b[cur - 2:cur], "little")
                     if is_valid_scalar(code) and code >= 0x80 and (chr(code).isalnum() or chr(code) in "_-"):
                         chars.append((cur - 3, cur, chr(code), b"\x80X\x00"))
                         cur -= 3
                         continue
-                if cur - 5 >= min_offset and b[cur - 5] == 0xC0:
+                if (cur - 5 >= min_offset and b[cur - 5] == 0xC0
+                        and not _is_compact_wstr_len_prefix(b, cur - 5, e_tag, min_offset, allow_tags=True)):
                     code = int.from_bytes(b[cur - 4:cur], "little")
                     if is_valid_scalar(code) and code >= 0x10000 and (chr(code).isalnum() or chr(code) in "_-"):
                         chars.append((cur - 5, cur, chr(code), b"\xc0X\x00\x00\x00"))
@@ -300,13 +404,15 @@ def find_account_tag_spans(b, min_offset=2):
                 break
             if len(chars) >= 2 and any(e0 - s0 > 1 for s0, e0, _, _ in chars):
                 chars.reverse()
-                handle = "".join(ch for _, _, ch, _ in chars)
-                if handle.strip("X"):
-                    s = chars[0][0]
-                    e = pos + 5
-                    rep = b"".join(r0 for _, _, _, r0 in chars) + b"X" * 5
-                    tag = handle + "#" + b[pos + 1:pos + 5].decode("ascii")
-                    out.append((s, e, rep, tag))
+                if chars[0][1] - chars[0][0] == 1 and _is_compact_wstr_len_prefix(b, chars[0][0], e_tag, min_offset):
+                    chars = chars[1:]
+                if len(chars) >= 2 and any(e0 - s0 > 1 for s0, e0, _, _ in chars):
+                    handle = "".join(ch for _, _, ch, _ in chars)
+                    if handle.strip("X"):
+                        s = chars[0][0]
+                        rep = b"".join(r0 for _, _, _, r0 in chars) + b"X" * 5
+                        tag = handle + "#" + b[pos + 1:pos + 5].decode("ascii")
+                        out.append((s, e_tag, rep, tag))
     # 2. UTF-16LE / UTF-16BE scan (both ASCII and Unicode handles including CJK U+4E00, never touching < min_offset)
     for enc, needle, opp_blank in (("utf-16-le", b"#\x00", b"\x00X"), ("utf-16-be", b"\x00#", b"X\x00")):
         pos = min_offset
@@ -700,7 +806,9 @@ class Scrubber:
                 self.names.add(n)
                 self._bnames.add(n.encode("ascii"))
                 self._lens = sorted({len(x) for x in self._bnames})
-            elif 2 <= len(n) <= 48 and not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in n):
+            elif (2 <= len(n) <= 48 and len(n.encode("utf-8")) >= 3
+                  and not all(ord(ch) < 0x80 and not ch.isalnum() for ch in n)
+                  and not any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in n)):
                 self.names.add(n)
                 self._unicode_name_encodings.extend(_encode_all_forms(n))
 
@@ -856,10 +964,10 @@ class Scrubber:
         if bytes(b) != before_tokens:
             hits["tokens"] = True
         before = bytes(b)
-        for s, e, r in self._name_spans(b):
+        for s, e, r, _ in find_account_tag_spans(bytes(b)):
             b[s:e] = r
             ranges.append((s, e))
-        for s, e, r, _ in find_account_tag_spans(bytes(b)):
+        for s, e, r in self._name_spans(b):
             b[s:e] = r
             ranges.append((s, e))
         for m in HEX_RUN.finditer(bytes(b)):
@@ -956,7 +1064,7 @@ def text_hits(text, names, notes=()):
             continue
         if NAME_CHARS.fullmatch(n):
             ascii_low[n.lower()] = n
-        else:
+        elif len(n.encode("utf-8", errors="replace")) >= 3:
             uni_names.append(n)
     if ascii_low:
         lens = sorted({len(n) for n in ascii_low})
@@ -968,13 +1076,10 @@ def text_hits(text, names, notes=()):
                         break
                     if run[i:i + n] in ascii_low:
                         out.append((s0 + i, s0 + i + n, ascii_low[run[i:i + n]]))
-    low_text = text.lower()
-    for term in uni_names + [nt for nt in notes if nt and len(nt.encode("utf-8")) >= 3 and nt.strip("X")]:
-        needle = term.lower()
-        at = low_text.find(needle, 0)
-        while at != -1:
-            out.append((at, at + len(needle), term))
-            at = low_text.find(needle, at + len(needle))
+    extra = uni_names + [nt for nt in notes if nt and len(nt.encode("utf-8", errors="replace")) >= 3 and nt.strip("X")]
+    for term in extra:
+        for m in re.finditer(re.escape(term), text, re.IGNORECASE):
+            out.append((m.start(), m.end(), term))
     return out
 
 
@@ -1004,9 +1109,9 @@ def _scrub_hex_bytes(b, scrubber, min_offset=0):
         b[s:e] = r
     for s, e, r in find_token_spans(bytes(b), min_offset=min_offset):
         b[s:e] = r
-    for s, e, r in scrubber._name_spans(b, min_offset=min_offset):
-        b[s:e] = r
     for s, e, r, _ in find_account_tag_spans(bytes(b), min_offset=min_offset):
+        b[s:e] = r
+    for s, e, r in scrubber._name_spans(b, min_offset=min_offset):
         b[s:e] = r
 
 
@@ -1098,11 +1203,12 @@ def scrub_timeline_hex(text, scrubber):
         body_line = line[:-len(eol)] if eol else line
         m = TIMELINE_LINE.match(body_line)
         if m:
-            prefix, kind1, arrow, mid_hex, body_hex, ellipsis = m.groups()
+            prefix, kind1, arrow, mid_hex, rec_len_s, body_hex, ellipsis = m.groups()
             if len(body_hex) % 2 == 0:
                 kind = "login" if kind1 == "l" else "instance"
                 direction = "S2C" if arrow == "S>C" else "C2S"
                 mid = int(mid_hex, 16)
+                rec_len = int(rec_len_s)
                 full = bytearray.fromhex(mid_hex + body_hex)
                 if not ellipsis:
                     tmp_rec = {"conn": -1, "dir": direction, "hex": full.hex(), "framed": "send"}
@@ -1110,20 +1216,31 @@ def scrub_timeline_hex(text, scrubber):
                     scrubber.scrub(tmp_rec)
                     scrubber.kind.pop(-1, None)
                     return prefix + tmp_rec["hex"][4:] + eol
-                # Truncated timeline line ('…'): preserve safe framing on private opcodes, blank visible Base 0x10 notes.
+                # Truncated timeline line ('…'): preserve safe framing on private opcodes, keep already-blanked
+                # WStr prefixes intact, and blank visible Base 0x10 notes.
                 if is_trade_market(kind, direction, mid, proto):
                     safe = 7 if len(full) >= 7 else 2
                     full[safe:] = bytes(len(full) - safe)
-                elif kind == "instance" and direction == "S2C" and mid in (owner_id, 0x0017, 0x00AD, 0x00CF, 0x0150):
+                elif kind == "instance" and direction == "S2C" and mid == owner_id:
+                    if any(full[2:]) and not is_blanked_wstr_prefix(full, 2):
+                        full[2:] = bytes(len(full) - 2)
+                elif kind == "instance" and direction == "C2S" and mid in (set_note_id, list_note_id):
+                    is_list = mid == list_note_id
+                    ok_prefix = (is_blanked_wstr_prefix(full, 7, max_trailer=6)
+                                 and (len(full) <= 2 or full[2] in (0, 1))) if is_list else is_blanked_wstr_prefix(full, 10)
+                    if any(full[2:]) and not ok_prefix:
+                        full[2:] = bytes(len(full) - 2)
+                elif kind == "instance" and direction == "S2C" and mid in (0x0017, 0x00AD, 0x00CF, 0x0150):
                     full[2:] = bytes(len(full) - 2)
-                elif kind == "instance" and direction == "C2S" and mid in (0x0015, 0x02DD, set_note_id, list_note_id):
+                elif kind == "instance" and direction == "C2S" and mid in (0x0015, 0x02DD):
                     full[2:] = bytes(len(full) - 2)
                 elif kind == "instance" and direction == "S2C" and mid in inv_ids:
                     for ns, ne in parse_inventory_prefix_notes(full, is_add=(mid == add_inv_id)):
                         full[ns:ne] = (b"X\x00" * ((ne - ns + 1) // 2))[:ne - ns]
                     _scrub_hex_bytes(full, scrubber, min_offset=2)
-                elif kind == "login" and direction == "S2C" and mid in CHAR_LIST_IDS:
-                    full[2:] = bytes(len(full) - 2)
+                elif kind == "login" and direction == "S2C" and is_char_list(mid, rec_len):
+                    if any(full[2:]) and not _is_blanked_char_list_prefix(full):
+                        full[2:] = bytes(len(full) - 2)
                 else:
                     _scrub_hex_bytes(full, scrubber, min_offset=2)
                 return prefix + full.hex()[4:] + ellipsis + eol
@@ -1390,9 +1507,8 @@ def scrub_files(paths, scrubber=None, context=None, texts=True, skip=()):
                 if ext == ".markers.txt":
                     new = scrub_markers(t, s.names, s.notes)
                 else:
-                    new = scrub_text(t, s.names, s.notes)
-                    if ext == ".timeline.txt":
-                        new = scrub_timeline_hex(new, s)
+                    new = scrub_timeline_hex(t, s) if ext == ".timeline.txt" else t
+                    new = scrub_text(new, s.names, s.notes)
                     if ext in LOCAL:
                         new = scrub_local(new)
                 if new != t:

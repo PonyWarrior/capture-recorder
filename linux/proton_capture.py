@@ -153,6 +153,8 @@ class Writer:
         with self.lock:
             if self.file.closed:
                 return
+            if self.scrubber and self.scrubber.protocol is None:
+                self.scrubber.protocol = scrub_capture.protocol_for_header(client)
             self.file.write(json.dumps({"client": client}) + "\n")
             self.file.flush()
 
