@@ -92,6 +92,7 @@ python capture_summary.py logs\cap.jsonl --exe "<path>\PathOfExileSteam.exe"
 | `obs_sync.py` | optional OBS sync (obs-websocket v5, standard library only) |
 | `tests\` | self-tests, no client needed: `python tests\test_capture_tools.py` |
 | `analysis\` | `capq.py`: query a recorded session (zones, entities, time windows, ids, decoded messages); `decoders.py`, `messages-3.30.json`; self-tests `python analysis\tests\test_capq.py` |
+| `replay\` | offline single-client capture replay server and client patcher ([replay/README.md](replay/README.md)); self-tests `python -m unittest discover -s replay/tests` |
 
 ## Output (one JSON object per line)
 
@@ -298,6 +299,16 @@ neither). The path options
 can also live in a git-ignored `analysis\capq.local.json`, keys with underscores and paths relative to `analysis\`,
 e.g. `{"logs": "../logs", "client_db": "../data/client.db"}`. The caches are rebuilt when the logs or the data files
 change.
+
+## Replaying a session (replay\)
+
+`replay\` plays back recorded `.jsonl` / `.capq` / `.capq.gz` captures offline into a patched **separate copy** of a supported Path of Exile client (`3.30.0e`, `3.29.3d`) using local Auth and Instance servers, multi-zone `0x0027` handoffs, and interactive/TCP playback controls (`pause`, `step`, `speed`, `seek_ms`, `seek_pkt`, `drop_opcode`, `drop_seq`). See [replay/README.md](replay/README.md) for the full guide.
+
+```
+python -m replay list logs\capture-20261209-215736.jsonl
+python -m replay patch --source "<poe-install-dir>" --dest "<patched-copy-dir>" --generate-keys
+python -m replay serve logs\capture-20261209-215736.jsonl --zones 0..2 --client-exe "<patched-copy-dir>\PathOfExileSteam.exe"
+```
 
 ## Other limits
 
