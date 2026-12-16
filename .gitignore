@@ -9,3 +9,4 @@ analysis/cache/
 analysis/capq.local.json
 linux/.build/
 linux/.tools/
+replay/login-keys.json
